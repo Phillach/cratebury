@@ -52,7 +52,7 @@ export default function Page() {
             Answer<span className="wide"> your agents</span>
           </a>
           <a href="#install">Install</a>
-          <a href={REPO}>GitHub</a>
+          <a href={REPO} target="_blank">GitHub</a>
         </nav>
       </header>
 
@@ -71,7 +71,7 @@ export default function Page() {
               <a className="button" href="#install">
                 Install Cratebury
               </a>
-              <a className="button quiet" href={REPO}>
+              <a className="button quiet" href={REPO} target="_blank">
                 See the code
               </a>
             </div>
@@ -131,7 +131,7 @@ export default function Page() {
             <div className="side">
               <h2>Build it on your Mac</h2>
               <p>
-                There is no download yet. Cratebury is written in <a href={BLOOD}>Blood</a>, a very young language, so these commands get Blood, build
+                There is no download yet. Cratebury is written in <a href={BLOOD} target="_blank">Blood</a>, a very young language, so these commands get Blood, build
                 the app and put it in your Applications folder.
               </p>
               <Command>{INSTALL}</Command>
@@ -142,7 +142,7 @@ export default function Page() {
                 <li>A Mac with Apple silicon and macOS 15 or newer</li>
                 <li>Homebrew and the Xcode Command Line Tools</li>
                 <li>
-                  <a href={REX}>Rex</a>, the terminal app where your agents run
+                  <a href={REX} target="_blank">Rex</a>, the terminal app where your agents run
                 </li>
                 <li>Claude Code, Pi or omp</li>
               </ul>
@@ -162,10 +162,9 @@ export default function Page() {
                 do!), and I made Cratebury to see what they are all doing without reading every terminal tab.
               </p>
               <p>
-                It took no sweat, a few tears and a lot of <a href={BLOOD}>Blood</a>, a new programming language I was curious
-                about.
+                It took no sweat, a few tears and a lot of <a href={BLOOD} target="_blank">Blood</a>.
               </p>
-              <a href={AUTHOR_PAGE}>Phillach on GitHub</a>
+              <a href={AUTHOR_PAGE} target="_blank">Phillach on GitHub</a>
             </div>
           </div>
         </section>
@@ -174,7 +173,7 @@ export default function Page() {
       <footer>
         <Woods />
         <p>
-          Cratebury is open source. <a href={REPO}>Read the code on GitHub</a>
+          Cratebury is open source. <a href={REPO} target="_blank">Read the code on GitHub</a>
         </p>
       </footer>
     </>
