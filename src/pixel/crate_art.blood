@@ -1,0 +1,166 @@
+/// The pictures of a crate, drawn as rows of letters.
+namespace pixel
+
+/// The colors of the letters. `P`, `p` and `q` are the planks in the color of the session.
+priv fn letter(c: u8, l: model.Livery) -> Option<u32> {
+    .Some(match c {
+        'k' => model.INK
+        'P' => l.light
+        'p' => l.body
+        'q' => l.dark
+        'w' => 0xd09858
+        'W' => 0x96683a
+        'l' => 0xfff6dc
+        's' => model.STRAW
+        'y' => 0xd99a28
+        'r' => 0xf0786a
+        'i' => 0xffffff
+        _ => return .None
+    })
+}
+
+/// Draws rows of letters. All rows have the same length.
+fn from_rows(rows: [str], l: model.Livery) -> Picture requires rows.len() > 0 {
+    let out = Picture.new(rows[0].len().to_i32(), rows.len().to_i32())
+    for y in 0..rows.len() {
+        for x in 0..rows[y].len() {
+            if letter(rows[y].byte(x), l) is .Some(rgb) { out.dot(x.to_i32(), y.to_i32(), rgb) }
+        }
+    }
+    out
+}
+
+priv const LID: [str; 5] = [".kkkkkkkkkkkkkk.", "kPPwPPPPPPPPwPPk", "kppwppppppppwppk", "kqqWqqqqqqqqWqqk", ".kkkkkkkkkkkkkk."]
+priv const AJAR: [str; 6] = ["..........kkkkk.", ".....kkkkkPwPPk.", "kkkkkPPPPPpwppkk", "kPwPPpppppqWqqk.", "kqWqqqqkkkkkkk..", ".kkkkkksssssyWk."]
+/// The lid on its way up: a gap, half open, and wide open with the straw inside.
+priv const GAP: [str; 7] = [".kkkkkkkkkkkkkk.", "kPPwPPPPPPPPwPPk", "kppwppppppppwppk", "kqqWqqqqqqqqWqqk", ".kkkkkkkkkkkkkk.", ".kwkkkkkkkkkkWk.", ".kwyssyysssyyWk."]
+priv const HALF: [str; 8] = [
+    ".kkkkkkkkkkkkkk.", ".kPwPPPPPPPPwPk.", ".kqWqqqqqqqqWqk.", ".kqWqqqqqqqqWqk.", ".kkkkkkkkkkkkkk.", ".kwkkkkkkkkkkWk.", ".kwssyssysssyWk.", ".kwysssyssyssWk.",
+]
+priv const WIDE: [str; 13] = [
+    ".kkkkkkkkkkkkkk.", ".kqWqqqqqqqqWqk.", ".kpWppppppppWpk.", ".kpWppppppppWpk.", ".kqWqqqqqqqqWqk.", ".kpWppppppppWpk.", ".kpWppppppppWpk.", ".kqWqqqqqqqqWqk."
+    ".kkkkkkkkkkkkkk.", ".kwkkkkkkkkkkWk.", ".kwkyksykskykWk.", ".kwssyssysssyWk.", ".kwysssyssyssWk.",
+]
+priv const BACK: [str; 10] = [
+    ".kwppppppppppWk.", ".kwPPPPPPPPPPWk.", ".kwqqqqqqqqqqWk.", ".kwppppppppppWk.", ".kwPPPPPPPPPPWk.", ".kwqqqqqqqqqqWk.", ".kwppppppppppWk.", ".kwppppppppppWk."
+    ".kwkkkkkkkkkkWk.", ".kk..........kk.",
+]
+priv const SIDE: [str; 10] = [
+    ".kwppppppppppWk.", ".kwPPPPPPllllWk.", ".kwqqqqqqllklWk.", ".kwppppppllklWk.", ".kwPPPPPPllllWk.", ".kwqqqqqqlkklWk.", ".kwppppppllllWk.", ".kwppppppppppWk."
+    ".kwkkkkkkkkkkWk.", ".kk..........kk.",
+]
+priv const CROWN: [str; 4] = ["k.k..k.k", "sksksksk", "ssssssss", "kyyyyyyk"]
+
+@derive(Copy, Eq, Show)
+enum Look { Work, Blink, Ask, Done, Rest, Fail, Gap, Half, Wide, Up, Right, Left }
+
+priv const LOOKS: [Look; 12] = [.Work, .Blink, .Ask, .Done, .Rest, .Fail, .Gap, .Half, .Wide, .Up, .Right, .Left]
+
+/// The middle rows of the shipping label: the eyes and the mouth.
+priv fn face(l: Look) -> [str; 4] {
+    match l {
+        .Work | .Gap | .Half | .Wide => ["lkllllkl", "lkllllkl", "llllllll", "lllkklll"]
+        .Blink => ["llllllll", "lkllllkl", "llllllll", "lllkklll"]
+        .Ask => ["lkllllkl", "lkllllkl", "lllkklll", "lllkklll"]
+        .Done => ["lkllllkl", "klkllklk", "lrlkklrl", "lllkklll"]
+        .Fail => ["klkllklk", "lkllllkl", "klkllklk", "lllkklll"]
+        .Rest | .Up | .Right | .Left => ["llllllll", "kkkllkkk", "llllllll", "lllkklll"]
+    }
+}
+
+priv fn crate_rows(look: Look) -> Vec<str> {
+    let rows: Vec<str> = []
+    match look {
+        .Gap => { for r in GAP { rows.push(r.clone()) } }
+        .Half => { for r in HALF { rows.push(r.clone()) } }
+        .Wide => { for r in WIDE { rows.push(r.clone()) } }
+        .Ask | .Fail => { for r in AJAR { rows.push(r.clone()) } }
+        _ => { for r in LID { rows.push(r.clone()) } }
+    }
+    match look {
+        .Up => { for r in BACK { rows.push(r.clone()) } }
+        .Right | .Left => { for r in SIDE { rows.push(r.clone()) } }
+        _ => {
+            let f = face(look)
+            rows.push(".kwppppppppppWk.")
+            rows.push(".kwpllllllllpWk.")
+            rows.push(".kwq${f[0]}qWk.")
+            rows.push(".kwp${f[1]}pWk.")
+            rows.push(".kwp${f[2]}pWk.")
+            rows.push(".kwq${f[3]}qWk.")
+            rows.push(".kwpllllllllpWk.")
+            rows.push(".kwppppppppppWk.")
+            rows.push(".kwkkkkkkkkkkWk.")
+            rows.push(".kk..........kk.")
+        }
+    }
+    rows
+}
+
+/// All pictures of the crates of one session.
+struct CrateArt {
+    livery: model.Livery,
+    /// In the order of `LOOKS`.
+    looks: Vec<Picture>,
+    /// The closed crate after 0 to 3 quarter turns.
+    turns: Vec<Picture>,
+}
+
+fn CrateArt.new(livery: model.Livery) -> CrateArt {
+    let looks: Vec<Picture> = []
+    for look in LOOKS {
+        let p = from_rows(crate_rows(look), livery)
+        looks.push(if look == Look.Left { mirrored(p) } else { move p })
+    }
+    let square = Picture.new(16, 16)
+    square.draw(from_rows(crate_rows(.Work), livery), 0, 0)
+    let turns: Vec<Picture> = [move square]
+    for i in 0..3u64 { turns.push(turned(turns[i])) }
+    CrateArt { livery, looks: move looks, turns: move turns }
+}
+
+fn CrateArt.look(a: CrateArt, look: Look) -> view Picture {
+    a.looks[LOOKS.find_index { l => l == look } ?? 0]
+}
+
+fn crown() -> Picture { from_rows(CROWN, model.PLAIN) }
+
+/// The look of a crate that stands still.
+fn look_of(s: model.Status) -> Look {
+    match s {
+        .Running => .Work
+        .Asking => .Ask
+        .Pending => .Rest
+        .Succeeded => .Done
+        .Failed => .Fail
+    }
+}
+
+/// The crate as an SVG picture of 16 x 22 pixels, for the panels.
+pub fn portrait(livery: model.Livery, status: model.Status, crown: bool) -> str {
+    let out = "<svg class=\"portrait\" viewBox=\"0 0 16 22\" shape-rendering=\"crispEdges\" aria-hidden=\"true\">"
+    let p = Picture.new(16, 22)
+    let body = from_rows(crate_rows(look_of(status)), livery)
+    p.draw(body, 0, 22 - body.h)
+    if crown { p.draw(from_rows(CROWN, livery), 4, std.num.max<i32>(0, 19 - body.h)) }
+    for y in 0..22i32 {
+        let x: i32 = 0
+        while x < 16 {
+            let color = p.at(x, y)
+            let end = x + 1
+            while end < 16 && p.at(end, y) == color { end += 1 }
+            if color != 0 {
+                out.push("<path fill=\"#${hex(color & 255)}${hex((color >> 8) & 255)}${hex((color >> 16) & 255)}\" d=\"M$x ${y}h${end - x}v1h-${end - x}z\"/>")
+            }
+            x = end
+        }
+    }
+    out.push("</svg>")
+    out
+}
+
+priv fn hex(n: u32) -> str {
+    let digits = "0123456789abcdef"
+    let (a, b) = ((n >> 4).to_u64(), (n & 15).to_u64())
+    "${digits[a..a + 1]}${digits[b..b + 1]}"
+}

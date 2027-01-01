@@ -1,0 +1,101 @@
+/// A temp folder with a fake `rex`, and builders for the JSON that the real programs write.
+namespace fleet
+
+/// The fake answers with the files `<command>.out`, or fails with the text in `<command>.fail`. It
+/// waits while `hold` exists, and writes each call to `log`.
+priv const FAKE_REX: str = r#"#!/bin/sh
+cd "$(dirname "$0")"
+case "$*" in
+  --help) key=help ;;
+  *--json*) key=snapshot; cat > input ;;
+  *client.list*) key=client ;;
+  *session.select*) key=select ;;
+  *) key=focus ;;
+esac
+echo "$key $REX_SESSION$REX_BLOCK$*" >> log
+while [ -f hold ]; do sleep 0.01; done
+if [ -f $key.fail ]; then cat $key.fail >&2; exit 1; fi
+if [ -f $key.out ]; then cat $key.out; fi
+"#
+
+priv const FAKE_OPEN: str = r#"#!/bin/sh
+echo "$*" >> "$(dirname "$0")/opened"
+"#
+
+// A closure in a test cannot pass on a failure, so these helpers stop the test instead.
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } { write_mode(path, text, 0o644) }
+
+priv fn write_mode(path: str, text: str, mode: u32) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, mode)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+    } catch { std.sys.IoError { .. } => assert false }
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+priv fn remove_file(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => assert false } }
+
+priv layer Real = { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess }
+
+/// Runs `body` with a temp folder. Returns whether it ran.
+priv fn with_folder(body: str -> ()) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let temp = std.r#test.TempDir.new() catch { std.sys.IoError { .. } => return false }
+    defer temp.close_quiet()
+    body(temp.path())
+    true
+}
+
+/// Runs `body` with a temp folder and a fake `rex` in it.
+priv fn with_rex(body: (str, Rex) -> ()) -> bool needs { std.sys.Env, std.sys.Fs } {
+    with_folder { dir =>
+        let rex = fake_rex(dir)
+        defer rex.close()
+        body(dir, rex)
+    }
+}
+
+/// A `Rex` that runs the fake in `dir`, with the three panes of `PANES`.
+priv fn fake_rex(dir: str) -> Rex needs { std.sys.Fs } {
+    write_mode("$dir/rex", FAKE_REX, 0o755)
+    write_mode("$dir/open", FAKE_OPEN, 0o755)
+    write_mode("$dir/lsof", "#!/bin/sh\ncd \"$$(dirname \"$$0\")\"\necho \"lsof $$*\" >> log\ncat lsof.out 2>/dev/null\n", 0o755)
+    write_file("$dir/snapshot.out", PANES)
+    write_file("$dir/client.out", r#"{"clients":[{"client_id":"test-client","info":{"kind":"app"},"connection_state":"connected"}]}"#)
+    Rex.new("$dir/rex", "$dir/open", ["PATH=/usr/bin:/bin"])
+}
+
+/// How many times the fake ran `key`.
+priv fn calls(dir: str, key: str) -> u64 needs { std.sys.Fs } {
+    let count: u64 = 0
+    for line in std.text.lines(read_file("$dir/log")) {
+        if line.starts_with("$key ") { count += 1 }
+    }
+    count
+}
+
+priv fn step(ms: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.millis(ms)) }
+
+priv const PANES: str = r#"[
+  {"session_id":"session:1001","session_label":"Pi project","block_id":"block:1001","window_id":"window:1001",
+   "process":{"pid":24707,"name":"node","argv0":"pi","cwd":"/fixture/project"},
+   "ancestors":[{"pid":24700,"name":"zsh"},{"pid":24699,"name":"login"}],"child":{"pid":24699,"name":"login"},
+   "status":[{"app":"pi","state":"working","owner":{"pid":24707,"name":"node"}}],"title":"pi"},
+  {"session_id":"session:1002","session_label":"Claude one","block_id":"block:1002","window_id":"window:1002",
+   "process":{"pid":24801,"name":"claude","cwd":"/fixture/claude-one"},
+   "ancestors":[{"pid":24800,"name":"zsh"}],"child":{"pid":24800,"name":"zsh"},
+   "status":[{"app":"claude-code","state":"working","owner":{"pid":24801,"name":"claude"}}],"title":"Read project"},
+  {"session_id":"session:1003","session_label":"Claude two","block_id":"block:1003","window_id":"window:1003",
+   "process":{"pid":24901,"name":"claude","cwd":"/fixture/claude-two"},
+   "status":[{"app":"claude-code","state":"idle","owner":{"pid":24901,"name":"claude"}}],"title":"Review project"}
+]"#
+
+priv const ONE_PANE: str = r#"[{"session_id":"session:1001","block_id":"block:1001","process":{"pid":24707,"name":"pi"}}]"#
+
+/// Waits 5 ms of real time, also under a test clock.
+priv fn pause() needs { std.sys.Process } {
+    let _ = try std.sys.Process.run_status(std.sys.Command { args: ["0.005"], ..std.sys.command("sleep") })
+}

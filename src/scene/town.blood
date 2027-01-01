@@ -1,0 +1,200 @@
+/// The part of the fleet that the village shows: one project, its worktrees, and the other projects.
+namespace scene
+
+@derive(Copy, Eq, Show)
+pub struct Counts { pub running: u64 = 0, pub asking: u64 = 0, pub pending: u64 = 0, pub done: u64 = 0 }
+
+priv fn Counts.add(mut c: Counts, s: model.Status) {
+    match s {
+        .Running => { c.running += 1 }
+        .Asking => { c.asking += 1 }
+        .Pending => { c.pending += 1 }
+        .Succeeded | .Failed => { c.done += 1 }
+    }
+}
+
+/// A member of the project in focus.
+pub struct Person {
+    pub member: model.Member,
+    /// The colors of its main session.
+    pub livery: model.Livery,
+    /// The color of its worktree, when the project has more than one.
+    pub flag: Option<u32> = .None,
+    /// Whether it works outside the worktree that the user chose.
+    pub hidden: bool = false,
+    /// Whether it went back into the crate of its parent.
+    pub absorbed: bool = false,
+}
+
+/// The members of one worktree.
+pub struct Group { pub path: str, pub branch: Option<str>, pub main: bool, pub color: u32, pub counts: Counts }
+
+pub struct Other { pub id: str, pub name: str, pub counts: Counts }
+
+pub struct Town {
+    pub name: Option<str> = .None,
+    pub people: Vec<Person> = Vec.new(),
+    pub groups: Vec<Group> = Vec.new(),
+    pub filter: Option<str> = .None,
+    pub others: Vec<Other> = Vec.new(),
+}
+
+/// The project to show: the current one, else the one with the saved name, else the one with the most work.
+pub fn choose_focus(s: model.State, current: Option<str>, saved: Option<str>) -> Option<str> {
+    if current is .Some(id) {
+        for p in s.projects {
+            if p.id == id { return .Some(p.id.clone()) }
+        }
+    }
+    if saved is .Some(name) {
+        for p in s.projects {
+            if p.name == name { return .Some(p.id.clone()) }
+        }
+    }
+    let best: Option<str> = .None
+    let best_score: i64 = -1
+    for p in s.projects {
+        let score: i64 = 0
+        for m in s.agents {
+            if m.project_id == p.id { score += weight(m) }
+        }
+        if score > best_score {
+            best = .Some(p.id.clone())
+            best_score = score
+        }
+    }
+    best
+}
+
+priv fn weight(m: model.Member) -> i64 {
+    match m.status {
+        .Asking => 8
+        .Running => if m.kind == model.Role.Mayor { 6 } else { 4 }
+        _ => 1
+    }
+}
+
+/// The town of project `focus`. A `filter` on a worktree without members is dropped.
+pub fn Town.of(s: model.State, colors: model.SessionColors, focus: str, filter: Option<str>) -> Town {
+    let t = Town {}
+    let worktrees: Vec<model.Worktree> = []
+    for p in s.projects {
+        if p.id == focus {
+            t.name = .Some(p.name.clone())
+            worktrees = p.worktrees.clone()
+        } else {
+            let other = Other { id: p.id.clone(), name: p.name.clone(), counts: Counts {} }
+            for m in s.agents {
+                if m.project_id != p.id { continue }
+                other.counts.add(m.status)
+            }
+            t.others.push(move other)
+        }
+    }
+    for m in s.agents {
+        if m.project_id == focus { t.join(m, colors.of(m), focus, worktrees) }
+    }
+    t.groups.sort_by { a, b =>
+        match rank(worktrees, a.path).cmp(rank(worktrees, b.path)) {
+            .Equal => a.path.cmp(b.path)
+            other => other
+        }
+    }
+    for i in 0..t.groups.len() { t.groups[i].color = model.FLAG_COLORS[i % 8] }
+
+    if filter is .Some(path) {
+        if t.group_of(path) is .Some(_) { t.filter = .Some(path.clone()) }
+    }
+    for i in 0..t.people.len() {
+        let path = folder_of(t.people[i].member, focus)
+        if t.groups.len() > 1 {
+            if t.group_of(path) is .Some(g) { t.people[i].flag = .Some(t.groups[g].color) }
+        }
+        let hidden = if t.filter is .Some(f) { f != path } else { false }
+        t.people[i].hidden = hidden
+    }
+    t
+}
+
+/// Where a member works. Without a worktree, this is the project itself.
+priv fn folder_of(m: model.Member, focus: str) -> view str { if m.worktree is .Some(w) { w } else { focus } }
+
+priv fn Town.group_of(t: Town, path: str) -> Option<u64> { t.groups.find_index { g => g.path == path } }
+
+/// The place of a worktree in its project. Unknown folders come last.
+priv fn rank(worktrees: Vec<model.Worktree>, path: str) -> u64 {
+    worktrees.find_index { w => w.path == path } ?? worktrees.len()
+}
+
+priv fn Town.join(mut t: Town, m: model.Member, livery: model.Livery, focus: str, worktrees: Vec<model.Worktree>) {
+    let path = folder_of(m, focus)
+    let i = t.group_of(path) ?? t.groups.len()
+    if i == t.groups.len() {
+        let group = Group { path: path.to_owned(), branch: .None, main: false, color: 0, counts: Counts {} }
+        for w in worktrees {
+            if w.path == path {
+                group.branch = w.branch.clone()
+                group.main = w.main
+            }
+        }
+        t.groups.push(move group)
+    }
+    if t.groups[i].branch.is_none() { t.groups[i].branch = m.branch.clone() }
+    t.groups[i].counts.add(m.status)
+    t.people.push(Person { member: m.clone(), livery })
+}
+
+/// Whether crate `id` stands in the village and can be selected.
+pub fn Town.has(t: Town, id: str) -> bool {
+    for p in t.people {
+        if p.member.id == id { return !p.hidden }
+    }
+    false
+}
+
+/// A crate in the list, and whether it stands below its main session.
+@derive(Copy, Eq, Show)
+pub struct Row { pub person: u64, pub nested: bool }
+
+/// The visible crates: each main session, then its agents. Sessions that need the user come first, then working ones.
+pub fn Town.rows(t: Town) -> Vec<Row> {
+    // The index of the crate at the head of each session, which is the agent itself when its main session does not show.
+    let heads: Vec<u64> = []
+    let urgencies: Vec<u64> = Vec.filled(t.people.len(), std.u64.MAX)
+    let rows: Vec<Row> = []
+    for i in 0..t.people.len() {
+        let head = t.head_of(i)
+        heads.push(head)
+        if !t.people[i].shows() { continue }
+        urgencies[head] = std.num.min<u64>(urgencies[head], urgency(t.people[i].member.status))
+        rows.push(Row { person: i, nested: head != i })
+    }
+    rows.sort_by_key { r =>
+        let head = heads[r.person]
+        let m = t.people[r.person].member
+        let since = t.people[head].member.started_at ?? 0
+        ((urgencies[head], since, head), (r.nested, urgency(m.status), m.started_at ?? 0))
+    }
+    rows
+}
+
+priv fn Town.head_of(t: Town, i: u64) -> u64 {
+    let m = t.people[i].member
+    if m.kind == model.Role.Mayor { return i }
+    let .Some(parent) = m.parent_id else { return i }
+    t.people.find_index { p => p.member.id == parent && p.member.kind == model.Role.Mayor && p.shows() } ?? i
+}
+
+/// Whether the crate is in the village now.
+pub fn Person.shows(p: Person) -> bool { !p.hidden && !p.absorbed }
+
+/// How soon the user wants to see a crate with this status, from `0`.
+priv fn urgency(s: model.Status) -> u64 {
+    match s {
+        .Asking => 0
+        .Running => 1
+        .Failed => 2
+        .Succeeded => 3
+        .Pending => 4
+    }
+}

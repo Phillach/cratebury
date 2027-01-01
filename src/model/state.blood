@@ -1,0 +1,91 @@
+/// One snapshot of the fleet, as sent to the page over SSE.
+namespace model
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Harness { Claude, Pi, Omp }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Role { Mayor, Agent }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Status { Running, Asking, Pending, Succeeded, Failed }
+
+/// What a tool call does, which decides the place a crate walks to.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Activity { Read, Edit, Test, Shell, Git, Web, Delegate, Think }
+
+@derive(Eq, Show, std.Json)
+pub struct Step {
+    pub tool: str,
+    pub kind: Activity,
+    pub detail: str,
+    /// Milliseconds since the Unix epoch.
+    pub at: Option<i64>,
+}
+
+/// The Rex pane that a main session runs in.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RexLink {
+    pub session_id: str,
+    pub session_label: Option<str>,
+    pub block_id: str,
+}
+
+/// A main session (mayor) or a subagent. Times are milliseconds since the Unix epoch.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Member {
+    pub id: str,
+    pub harness: Harness,
+    pub kind: Role,
+    /// The agent type, such as `Explore`, or `mayor`.
+    @std.Json(rename: "type")
+    pub agent_type: str,
+    /// Empty for agents, which show a name made from their ID.
+    pub name: str = "",
+    pub description: str = "",
+    pub status: Status,
+    pub activity: str = "",
+    pub current: Option<Step> = .None,
+    pub recent: Vec<Step> = Vec.new(),
+    /// Whether it runs, but waits for the model instead of a tool.
+    pub thinking: bool = false,
+    pub model: Option<str> = .None,
+    pub effort: Option<str> = .None,
+    /// The report of an agent, or the last message of a main session that does not work now.
+    pub handback: Option<str> = .None,
+    /// The question that the session waits for.
+    pub ask: Option<Ask> = .None,
+    pub started_at: Option<i64> = .None,
+    pub updated_at: Option<i64> = .None,
+    pub finished_at: Option<i64> = .None,
+    pub project_id: str = "name:unknown",
+    pub project_name: str = "Unknown project",
+    pub worktree: Option<str> = .None,
+    pub is_main_worktree: bool = true,
+    pub branch: Option<str> = .None,
+    /// The mayor that an agent belongs to.
+    pub parent_id: Option<str> = .None,
+    pub parent_name: Option<str> = .None,
+    /// The agent that started this agent.
+    pub spawned_by: Option<str> = .None,
+    pub rex: Option<RexLink> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Worktree { pub path: str, pub branch: Option<str>, pub main: bool }
+
+@derive(Eq, Show, std.Json)
+pub struct Project { pub id: str, pub name: str, pub worktrees: Vec<Worktree> }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Mode { Live, Demo }
+
+@derive(Eq, Show, std.Json)
+pub struct State { pub mode: Mode, pub projects: Vec<Project>, pub agents: Vec<Member> }

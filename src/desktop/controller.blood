@@ -1,0 +1,291 @@
+/// The Objective-C class that AppKit, WebKit and the notification center call.
+namespace desktop
+
+pub shareable extern service Callbacks {
+    @c_symbol("cratebury_launched") fn launched() -> std.ffi.CFn<fn(u64, objc.ObjcSel, u64) -> ()>
+    @c_symbol("cratebury_reopen") fn reopen() -> std.ffi.CFn<fn(u64, objc.ObjcSel, u64, bool) -> bool>
+    @c_symbol("cratebury_will_quit") fn will_quit() -> std.ffi.CFn<fn(u64, objc.ObjcSel, u64) -> ()>
+    @c_symbol("cratebury_yes") fn yes() -> std.ffi.CFn<fn(u64, objc.ObjcSel, u64) -> bool>
+    @c_symbol("cratebury_close") fn close() -> std.ffi.CFn<fn(u64, objc.ObjcSel, u64) -> bool>
+    @c_symbol("cratebury_resized") fn resized() -> std.ffi.CFn<fn(u64, objc.ObjcSel, u64) -> ()>
+    @c_symbol("cratebury_loaded") fn page_loaded() -> std.ffi.CFn<fn(u64, objc.ObjcSel, u64, u64) -> ()>
+    @c_symbol("cratebury_load_failed") fn load_failed() -> std.ffi.CFn<fn(u64, objc.ObjcSel, u64, u64, u64) -> ()>
+    @c_symbol("cratebury_navigate") fn navigate() -> std.ffi.CFn<fn(u64, objc.ObjcSel, u64, Obj, u64) -> ()>
+    @c_symbol("cratebury_new_window") fn new_window() -> std.ffi.CFn<fn(u64, objc.ObjcSel, u64, u64, Obj, u64) -> u64>
+    @c_symbol("cratebury_present") fn present() -> std.ffi.CFn<fn(u64, objc.ObjcSel, u64, u64, u64) -> ()>
+    @c_symbol("cratebury_clicked") fn clicked() -> std.ffi.CFn<fn(u64, objc.ObjcSel, u64, Obj, u64) -> ()>
+    @c_symbol("cratebury_open") fn open() -> std.ffi.CFn<fn(u64, objc.ObjcSel, u64) -> ()>
+    @c_symbol("cratebury_answer") fn answer() -> std.ffi.CFn<fn(u64, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("cratebury_project") fn project() -> std.ffi.CFn<fn(u64, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("cratebury_login") fn login() -> std.ffi.CFn<fn(u64, objc.ObjcSel, u64) -> ()>
+    @c_symbol("cratebury_about") fn about() -> std.ffi.CFn<fn(u64, objc.ObjcSel, u64) -> ()>
+    @c_symbol("cratebury_reload") fn reload() -> std.ffi.CFn<fn(u64, objc.ObjcSel, u64) -> ()>
+    @c_symbol("cratebury_zoom") fn zoom() -> std.ffi.CFn<fn(u64, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("cratebury_capture") fn capture() -> std.ffi.CFn<fn(u64, objc.ObjcSel, u64) -> ()>
+    @c_symbol("cratebury_drag") fn drag() -> std.ffi.CFn<fn(Obj, objc.ObjcSel, Obj) -> ()>
+    @c_symbol("cratebury_hot_key") fn hot_key() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>
+}
+
+/// Calls the completion block that Apple passes to a delegate: its code pointer is at byte 16.
+pub extern service BlockCall {
+    @indirect fn call(code: u64, block: u64)
+    @indirect fn call_with(code: u64, block: u64, value: i64)
+}
+
+priv fn code_of(block: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(block + 16).read() }
+
+/// Everything a callback can use.
+layer Desk = { Ns, MainQueue, objc.Runtime, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess }
+
+priv fn app_of(me: u64) -> u64 needs { Ns } {
+    let out: u64 = 0
+    let _ = Ns.get_variable(Obj { raw: me }, c"_app", mut out)
+    out
+}
+
+@c_fn("cratebury_on_main")
+pub fn on_main(letter: u64) {
+    provide { Desk } {
+        let Letter { app, news } = std.hot.box_into_inner<Letter>(letter)
+        receive(app, move news)
+    }
+}
+
+/// The `aevt` data that macOS adds when it opens a login item.
+priv const EVENT_DATA: u32 = 0x70726474
+priv const LOGIN_ITEM: u32 = 0x6c676974
+
+@c_fn("cratebury_launched")
+pub fn on_launched(me: u64, cmd: objc.ObjcSel, note: u64) {
+    provide { Desk } {
+        let event = Ns.current_apple_event(Ns.apple_events(Ns.class_named(c"NSAppleEventManager")))
+        let .Some(e) = event else { return }
+        let .Some(data) = Ns.event_param(e, EVENT_DATA) else { return }
+        if Ns.event_code(data) == LOGIN_ITEM { std.hot.with_box_mut<App, ()>(app_of(me)) { mut a => a.reveal = false } }
+    }
+}
+
+@c_fn("cratebury_reopen")
+pub fn on_reopen(me: u64, cmd: objc.ObjcSel, sender: u64, visible: bool) -> bool {
+    provide { Desk } { show_window(parts(app_of(me)).window) }
+    false
+}
+
+@c_fn("cratebury_will_quit")
+pub fn on_will_quit(me: u64, cmd: objc.ObjcSel, note: u64) {
+    provide { Desk } {
+        let app = app_of(me)
+        save_frame(app)
+        // The server also ends by itself when this process is gone.
+        let server = std.hot.with_box<App, Option<u32>>(app) { a => a.server }
+        if server is .Some(pid) {
+            std.sys.Process.kill(pid.to_u64(), 15) catch { std.os.Errno { .. } => say("The village server already ended.") }
+        }
+    }
+}
+
+@c_fn("cratebury_yes")
+pub fn on_yes(me: u64, cmd: objc.ObjcSel, sender: u64) -> bool { true }
+
+@c_fn("cratebury_close")
+pub fn on_close(me: u64, cmd: objc.ObjcSel, sender: u64) -> bool {
+    provide { Desk } {
+        let app = app_of(me)
+        save_frame(app)
+        Ns.hide(parts(app).window, .None)
+    }
+    false
+}
+
+@c_fn("cratebury_resized")
+pub fn on_resized(me: u64, cmd: objc.ObjcSel, note: u64) {
+    provide { Desk } { place_buttons(parts(app_of(me)).window) }
+}
+
+@c_fn("cratebury_loaded")
+pub fn on_loaded(me: u64, cmd: objc.ObjcSel, web: u64, navigation: u64) {
+    provide { Desk } {
+        let app = app_of(me)
+        let (first, reveal, quiet, capturing) = std.hot.with_box_mut<App, (bool, bool, bool, bool)>(app) { mut a =>
+            let first = !a.loaded
+            let reveal = a.reveal
+            a.loaded = true
+            a.reveal = false
+            (first, reveal, a.quiet, a.capture.is_some())
+        }
+        if reveal {
+            let window = parts(app).window
+            if quiet { show_behind(window) } else { show_window(window) }
+        }
+        if first && capturing { Ns.perform_later(Obj { raw: me }, objc.Runtime.sel_register(c"captureWindow:"), .None, 7.0) }
+    }
+}
+
+@c_fn("cratebury_load_failed")
+pub fn on_load_failed(me: u64, cmd: objc.ObjcSel, web: u64, navigation: u64, error: u64) {
+    provide { Desk } { Ns.perform_later(Obj { raw: me }, objc.Runtime.sel_register(c"reloadVillage:"), .None, 1.0) }
+}
+
+/// The address of a link that belongs in the browser.
+priv fn is_web(url: str) -> bool { url.starts_with("http://") || url.starts_with("https://") }
+
+priv fn address_of(action: Obj) -> str needs { Ns } {
+    let .Some(url) = Ns.request_url(Ns.request_of(action)) else { return "" }
+    text_of(Ns.absolute(url))
+}
+
+@c_fn("cratebury_navigate")
+pub fn on_navigate(me: u64, cmd: objc.ObjcSel, web: u64, action: Obj, decide: u64) {
+    provide { Desk, std.Unsafe, BlockCall } {
+        let home = std.hot.with_box<App, str>(app_of(me)) { a => "${a.address}/" }
+        let url = address_of(action)
+        // Without a frame it asks for a new window, which `on_new_window` handles.
+        let stay = url.starts_with(home) || Ns.target_frame(action).is_none()
+        if !stay && is_web(url) { open_outside(url) }
+        BlockCall.call_with(code_of(decide), decide, if stay { 1 } else { 0 })
+    }
+}
+
+@c_fn("cratebury_new_window")
+pub fn on_new_window(me: u64, cmd: objc.ObjcSel, web: u64, config: u64, action: Obj, features: u64) -> u64 {
+    provide { Desk } {
+        let url = address_of(action)
+        if is_web(url) { open_outside(url) }
+    }
+    0
+}
+
+@c_fn("cratebury_present")
+pub fn on_present(me: u64, cmd: objc.ObjcSel, center: u64, notification: u64, done: u64) {
+    // List, banner and sound, also while the app is in front.
+    provide { std.Unsafe, BlockCall } { BlockCall.call_with(code_of(done), done, 26) }
+}
+
+@c_fn("cratebury_clicked")
+pub fn on_clicked(me: u64, cmd: objc.ObjcSel, center: u64, response: Obj, done: u64) {
+    provide { Desk, std.Unsafe, BlockCall } {
+        if text_of(.Some(Ns.action_id(response))) == "com.apple.UNNotificationDefaultActionIdentifier" {
+            let info = Ns.info(Ns.notification_content(Ns.notification_request_of(Ns.notification_of(response))))
+            if info is .Some(map) { open_agent(app_of(me), text_of(Ns.get(map, text(AGENT_KEY)))) }
+        }
+        BlockCall.call(code_of(done), done)
+    }
+}
+
+@c_fn("cratebury_open")
+pub fn on_open(me: u64, cmd: objc.ObjcSel, sender: u64) {
+    provide { Desk } { show_window(parts(app_of(me)).window) }
+}
+
+@c_fn("cratebury_answer")
+pub fn on_answer(me: u64, cmd: objc.ObjcSel, item: Obj) {
+    provide { Desk } { open_agent(app_of(me), text_of(Ns.represented(item))) }
+}
+
+@c_fn("cratebury_project")
+pub fn on_project(me: u64, cmd: objc.ObjcSel, item: Obj) {
+    provide { Desk } { run_in_page(app_of(me), "focusProject", text_of(Ns.represented(item))) }
+}
+
+@c_fn("cratebury_login")
+pub fn on_login(me: u64, cmd: objc.ObjcSel, item: u64) {
+    provide { Desk } { toggle_login(app_of(me)) }
+}
+
+@c_fn("cratebury_about")
+pub fn on_about(me: u64, cmd: objc.ObjcSel, item: u64) {
+    provide { Desk } {
+        let options = new_map()
+        Ns.put(options, text("Cratebury"), text("ApplicationName"))
+        Ns.put(options, text("A village for your coding agents"), text("Copyright"))
+        let app = Ns.app(Ns.class_named(c"NSApplication"))
+        Ns.activate(app, true)
+        Ns.about(app, options)
+    }
+}
+
+@c_fn("cratebury_reload")
+pub fn on_reload(me: u64, cmd: objc.ObjcSel, sender: u64) {
+    provide { Desk } { load_page(app_of(me)) }
+}
+
+@c_fn("cratebury_zoom")
+pub fn on_zoom(me: u64, cmd: objc.ObjcSel, item: Obj) {
+    provide { Desk } {
+        let web = parts(app_of(me)).web
+        let way = Ns.tag(item)
+        let zoom = if way == 0 { 1.0 } else if way > 0 { Ns.page_zoom(web) * 1.1 } else { Ns.page_zoom(web) / 1.1 }
+        Ns.set_page_zoom(web, std.num.clamp<f64>(zoom, 0.25, 5.0))
+    }
+}
+
+@c_fn("cratebury_capture")
+pub fn on_capture(me: u64, cmd: objc.ObjcSel, sender: u64) {
+    provide { Desk } {
+        let app = app_of(me)
+        let path = std.hot.with_box<App, Option<str>>(app) { a => a.capture.clone() }
+        if path is .Some(file) { capture(app, file) }
+    }
+}
+
+/// The strip at the top of the page moves the window, like a title bar.
+@c_fn("cratebury_drag")
+pub fn on_drag(strip: Obj, cmd: objc.ObjcSel, event: Obj) {
+    provide { Desk } {
+        let .Some(window) = Ns.window_of(strip) else { return }
+        if Ns.clicks(event) == 2 { Ns.zoom(window, .None) } else { Ns.drag(window, event) }
+    }
+}
+
+@c_fn("cratebury_hot_key")
+pub fn on_hot_key(next: u64, event: u64, app: u64) -> i32 {
+    provide { Desk } { toggle_window(parts(app).window) }
+    0
+}
+
+pub extern service Classes {
+    fn new_class(parent: Obj, name: std.ffi.CStr, extra: u64) -> Obj = "objc_allocateClassPair"
+    fn add_variable(c: Obj, name: std.ffi.CStr, size: u64, align_log2: u8, types: std.ffi.CStr) -> bool = "class_addIvar"
+    fn add_method(c: Obj, sel: objc.ObjcSel, code: u64, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn register(c: Obj) = "objc_registerClassPair"
+}
+
+priv fn add<F>(c: Obj, name: std.ffi.CStr, f: std.ffi.CFn<F>, types: std.ffi.CStr) needs { Classes, objc.Runtime } {
+    let added = Classes.add_method(c, objc.Runtime.sel_register(name), f.raw(), types)
+    assert added
+}
+
+/// Registers the two classes of the app: `Cratebury`, its delegate, and the drag strip.
+/// `objc.ClassBuilder` cannot do it: the compiler refuses its `add_method` outside Blood's own tree.
+pub fn register_classes() needs { Ns, Classes, objc.Runtime, Callbacks } {
+    let b = Classes.new_class(Ns.class_named(c"NSObject"), c"Cratebury", 0)
+    let stored = Classes.add_variable(b, c"_app", 8, 3, c"Q")
+    assert stored
+    add(b, c"applicationDidFinishLaunching:", Callbacks.launched(), c"v@:@")
+    add(b, c"applicationShouldHandleReopen:hasVisibleWindows:", Callbacks.reopen(), c"B@:@B")
+    add(b, c"applicationWillTerminate:", Callbacks.will_quit(), c"v@:@")
+    add(b, c"applicationSupportsSecureRestorableState:", Callbacks.yes(), c"B@:@")
+    add(b, c"windowShouldClose:", Callbacks.close(), c"B@:@")
+    add(b, c"windowDidResize:", Callbacks.resized(), c"v@:@")
+    add(b, c"windowDidBecomeKey:", Callbacks.resized(), c"v@:@")
+    add(b, c"windowDidExitFullScreen:", Callbacks.resized(), c"v@:@")
+    add(b, c"webView:didFinishNavigation:", Callbacks.page_loaded(), c"v@:@@")
+    add(b, c"webView:didFailProvisionalNavigation:withError:", Callbacks.load_failed(), c"v@:@@@")
+    add(b, c"webView:decidePolicyForNavigationAction:decisionHandler:", Callbacks.navigate(), c"v@:@@@?")
+    add(b, c"webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:", Callbacks.new_window(), c"@@:@@@@")
+    add(b, c"webViewWebContentProcessDidTerminate:", Callbacks.reload(), c"v@:@")
+    add(b, c"userNotificationCenter:willPresentNotification:withCompletionHandler:", Callbacks.present(), c"v@:@@@?")
+    add(b, c"userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:", Callbacks.clicked(), c"v@:@@@?")
+    add(b, c"openVillage:", Callbacks.open(), c"v@:@")
+    add(b, c"answerAgent:", Callbacks.answer(), c"v@:@")
+    add(b, c"openProject:", Callbacks.project(), c"v@:@")
+    add(b, c"toggleLogin:", Callbacks.login(), c"v@:@")
+    add(b, c"aboutVillage:", Callbacks.about(), c"v@:@")
+    add(b, c"reloadVillage:", Callbacks.reload(), c"v@:@")
+    add(b, c"zoomPage:", Callbacks.zoom(), c"v@:@")
+    add(b, c"captureWindow:", Callbacks.capture(), c"v@:@")
+    Classes.register(b)
+    let strip = Classes.new_class(Ns.class_named(c"NSView"), c"CrateburyStrip", 0)
+    add(strip, c"mouseDown:", Callbacks.drag(), c"v@:@")
+    Classes.register(strip)
+}

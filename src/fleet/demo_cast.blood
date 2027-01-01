@@ -1,0 +1,232 @@
+/// The projects, sessions and agents of the demo fleet.
+namespace fleet
+
+priv struct DemoTree { branch: str, path: str }
+
+priv struct DemoProject { id: str, name: str, trees: Vec<DemoTree> }
+
+/// A tool call in a demo. `command` is the shell command that decides the place of a `Bash` step.
+priv struct Act { tool: str, detail: str, command: str = "" }
+
+priv struct DemoMayor {
+    id: str,
+    name: str,
+    harness: model.Harness,
+    /// The name of a `DemoProject`.
+    project: str,
+    branch: str,
+    description: str,
+    status: model.Status,
+    model: str,
+    effort: str,
+    /// What it says, in turn.
+    says: Vec<str>,
+    acts: Vec<Act> = [],
+}
+
+priv struct DemoAgent {
+    agent_type: str,
+    harness: model.Harness = .Claude,
+    project: str = "recipe-box",
+    branch: str,
+    description: str,
+    parent: str = "mayor:demo-12",
+    /// The type of the agent that started this one. Empty when its mayor did.
+    spawner: str = "",
+    model: str = "claude-sonnet-5-5",
+    effort: str = "medium",
+    acts: Vec<Act>,
+}
+
+priv fn demo_projects() -> Vec<DemoProject> {
+    [
+        DemoProject {
+            id: "/demo/recipe-box"
+            name: "recipe-box"
+            trees: [
+                DemoTree { branch: "main", path: "~/code/recipe-box" }
+                DemoTree { branch: "feat/12-export-pdf", path: "~/worktrees/recipe-box/1/recipe-box" }
+                DemoTree { branch: "feat/8-recipe-import", path: "~/worktrees/recipe-box/2/recipe-box" }
+                DemoTree { branch: "feat/9-shopping-list", path: "~/worktrees/recipe-box/3/recipe-box" }
+            ]
+        }
+        DemoProject {
+            id: "/demo/paper-boats"
+            name: "paper-boats"
+            trees: [
+                DemoTree { branch: "main", path: "~/code/paper-boats" }
+                DemoTree { branch: "feat/wind-report", path: "~/worktrees/paper-boats/1/paper-boats" }
+            ]
+        }
+        DemoProject { id: "/demo/tide-clock", name: "tide-clock", trees: [DemoTree { branch: "main", path: "~/code/tide-clock" }] }
+    ]
+}
+
+priv fn demo_mayors() -> Vec<DemoMayor> {
+    [
+        DemoMayor {
+            id: "mayor:demo-12", name: "export-pdf", harness: .Claude, project: "recipe-box", branch: "main"
+            description: "Export recipes as PDF", status: .Running, model: "claude-opus-5-5", effort: "medium"
+            says: ["Waits for the sub-agent", "Reads the report of the sub-agent", "Checks the tracking issue", "Plans the next step"]
+            acts: [
+                Act { tool: "Agent", detail: "Sends general-purpose: Build the PDF export" }
+                Act { tool: "Read", detail: "Reads the report of the sub-agent" }
+                Act { tool: "Bash", detail: "Checks the tracking issue", command: "gh issue view 12" }
+                Act { tool: "advisor", detail: "Asks the advisor" }
+            ]
+        }
+        DemoMayor {
+            id: "mayor:demo-dark", name: "dark-mode", harness: .Omp, project: "recipe-box", branch: "main"
+            description: "Add a dark mode", status: .Running, model: "claude-opus-5-5", effort: "high"
+            says: ["Reads the styles", "Edits the color tokens", "Measures the contrast", "Runs the visual tests"]
+            acts: [
+                Act { tool: "Read", detail: "Reads src/styles.css" }
+                Act { tool: "Edit", detail: "Edits src/styles.css" }
+                Act { tool: "Bash", detail: "Measures the contrast", command: "python3 scripts/contrast.py" }
+                Act { tool: "Bash", detail: "Runs the visual tests", command: "npm test" }
+            ]
+        }
+        DemoMayor {
+            id: "mayor:demo-31", name: "pr-31", harness: .Claude, project: "recipe-box", branch: "feat/9-shopping-list"
+            description: "Answer the review of PR 31", status: .Succeeded, model: "claude-opus-5-5", effort: "medium"
+            says: ["Done. Your turn"]
+        }
+        DemoMayor {
+            id: "mayor:demo-8", name: "wind-report", harness: .Pi, project: "paper-boats", branch: "feat/wind-report"
+            description: "Report the wind for each race", status: .Asking, model: "openai-codex/gpt-6.1-sol", effort: "high"
+            says: ["Has a question for you"]
+        }
+        DemoMayor {
+            id: "mayor:demo-tides", name: "tide-clock", harness: .Omp, project: "tide-clock", branch: "main"
+            description: "Draw the moon phases", status: .Succeeded, model: "claude-opus-5-5", effort: "medium"
+            says: ["Done. Your turn"]
+        }
+    ]
+}
+
+/// The agents that work in a loop.
+priv fn demo_agents() -> Vec<DemoAgent> {
+    [
+        DemoAgent {
+            agent_type: "general-purpose", description: "Build the PDF export", branch: "feat/12-export-pdf"
+            acts: [
+                Act { tool: "Bash", detail: "Creates the branch feat/12-export-pdf", command: "git checkout -b feat/12-export-pdf" }
+                Act { tool: "Agent", detail: "Sends Plan: Plan the export for issue 12" }
+                Act { tool: "Bash", detail: "Updates the tracking issue status", command: "gh issue edit 12" }
+                Act { tool: "Agent", detail: "Sends fork: Write the export code" }
+                Act { tool: "Bash", detail: "Pushes the checkpoint", command: "git push" }
+                Act { tool: "Agent", detail: "Sends Explore: Check the import branch" }
+                Act { tool: "Bash", detail: "Opens the pull request", command: "gh pr create" }
+            ]
+        }
+        DemoAgent {
+            agent_type: "Plan", spawner: "general-purpose", description: "Plan the export for issue 12", branch: "feat/12-export-pdf"
+            model: "claude-opus-5-5", effort: "high"
+            acts: [
+                Act { tool: "Bash", detail: "Reads issue 12 and its comments", command: "gh issue view 12" }
+                Act { tool: "Read", detail: "Reads README.md" }
+                Act { tool: "Read", detail: "Reads AGENTS.md" }
+                Act { tool: "Grep", detail: "Searches for \"exporter\"" }
+                Act { tool: "Read", detail: "Reads src/recipeFile.ts" }
+                Act { tool: "advisor", detail: "Asks the advisor" }
+            ]
+        }
+        DemoAgent {
+            agent_type: "fork", spawner: "general-purpose", description: "Write the export code", branch: "feat/12-export-pdf"
+            acts: [
+                Act { tool: "Read", detail: "Reads src/App.tsx" }
+                Act { tool: "Edit", detail: "Edits src/exportPdf.ts" }
+                Act { tool: "Edit", detail: "Edits src/RecipeMenu.tsx" }
+                Act { tool: "Bash", detail: "Makes a sample PDF", command: "node scripts/sample.js" }
+                Act { tool: "Bash", detail: "Runs the unit tests", command: "npm test" }
+                Act { tool: "Edit", detail: "Edits src/exportPdf.test.ts" }
+                Act { tool: "Bash", detail: "Runs lint and typecheck", command: "npm run lint && npm run typecheck" }
+                Act { tool: "Bash", detail: "Commits the change", command: "git commit -m \"Export recipes as PDF\"" }
+            ]
+        }
+        DemoAgent {
+            agent_type: "Explore", spawner: "general-purpose", description: "Check the import branch", branch: "feat/8-recipe-import"
+            model: "claude-opus-5-5", effort: "high"
+            acts: [
+                Act { tool: "Bash", detail: "Shows the diff against main", command: "git diff main..." }
+                Act { tool: "Read", detail: "Reads src/recipeFile.ts" }
+                Act { tool: "Read", detail: "Reads src/recipeFile.test.ts" }
+                Act { tool: "Bash", detail: "Runs the full test suite", command: "npm test" }
+                Act { tool: "Grep", detail: "Searches for \"NaN\"" }
+            ]
+        }
+        DemoAgent {
+            agent_type: "Explore", harness: .Pi, description: "Find where colors are computed", branch: "main", parent: "mayor:demo-dark"
+            model: "claude-haiku-5-5", effort: "low"
+            acts: [
+                Act { tool: "Grep", detail: "Searches for \"THEME_COLORS\"" }
+                Act { tool: "Glob", detail: "Finds src/**/*.ts" }
+                Act { tool: "Read", detail: "Reads src/theme.ts" }
+            ]
+        }
+        DemoAgent {
+            agent_type: "web-fetch", description: "Research dark mode support", branch: "main", parent: "mayor:demo-dark"
+            acts: [
+                Act { tool: "Read", detail: "Reads src/styles.css" }
+                Act { tool: "WebSearch", detail: "Searches the web: prefers-color-scheme best practices" }
+                Act { tool: "WebFetch", detail: "Reads developer.mozilla.org" }
+                Act { tool: "Grep", detail: "Searches for \"--color\"" }
+                Act { tool: "advisor", detail: "Asks the advisor" }
+            ]
+        }
+        DemoAgent {
+            agent_type: "general-purpose", harness: .Pi, project: "paper-boats", parent: "mayor:demo-8"
+            description: "Write the wind report", branch: "feat/wind-report"
+            acts: [
+                Act { tool: "Read", detail: "Reads lib/boats/wind.ex" }
+                Act { tool: "Edit", detail: "Edits lib/boats/report.ex" }
+                Act { tool: "Bash", detail: "Runs the ExUnit tests", command: "mix test" }
+                Act { tool: "Bash", detail: "Commits the change", command: "git commit -m \"Add the wind report\"" }
+            ]
+        }
+        DemoAgent {
+            agent_type: "Explore", harness: .Pi, project: "paper-boats", parent: "mayor:demo-8"
+            description: "Find the race rules", branch: "main", model: "claude-haiku-5-5", effort: "low"
+            acts: [
+                Act { tool: "Grep", detail: "Searches for \"wind_speed\"" }
+                Act { tool: "Read", detail: "Reads lib/boats/rules.ex" }
+            ]
+        }
+    ]
+}
+
+/// An agent that made no progress for a while.
+priv fn demo_sleeper() -> DemoAgent {
+    DemoAgent {
+        agent_type: "fork", description: "Fix review findings issue 8", branch: "feat/8-recipe-import", parent: "mayor:demo-31"
+        acts: [Act { tool: "Bash", detail: "Waits for the CI run", command: "gh run watch" }]
+    }
+}
+
+/// An agent that stopped with a question.
+priv fn demo_asker() -> DemoAgent {
+    DemoAgent {
+        agent_type: "general-purpose", description: "Apply PR answers on PR 31", branch: "feat/9-shopping-list", parent: "mayor:demo-31"
+        acts: [Act { tool: "Bash", detail: "Reads the PR threads", command: "gh pr view 31 --comments" }]
+    }
+}
+
+/// What the demo session with a question asks.
+priv fn demo_ask() -> model.Ask {
+    let yes = model.Choice { label: "Wind arrows (Recommended)", description: "Small arrows show the direction at each buoy.", chosen: true }
+    let no = model.Choice { label: "Numbers only", description: "Shorter, and easy to print." }
+    let extras: Vec<model.Choice> = [model.Choice { label: "Tides" }, model.Choice { label: "Sunset" }, model.Choice { label: "Rain" }]
+    model.Ask {
+        id: "demo-ask"
+        intro: "The report is almost ready. Two things are your choice."
+        questions: [
+            model.Question { title: "How must the report show the wind?", kind: .One, choices: [yes, no], other: true }
+            model.Question { title: "What else belongs in the report?", kind: .Many, choices: extras, other: true }
+        ]
+    }
+}
+
+/// The last message of a demo session that waits.
+priv const DEMO_MESSAGE: str = "All review comments are answered.\n\nTwo things could come next:\n1. Merge the pull request (recommended).\n2. Wait for a second review.\n\nWhich one do you want?"
+
+priv const DEMO_QUESTION: str = "BLOCKED: The user asked for two export formats, but the spec allows only one. Which format must be the default?"

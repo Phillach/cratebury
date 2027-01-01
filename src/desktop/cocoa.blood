@@ -1,0 +1,216 @@
+/// The AppKit, WebKit and Foundation calls of the app. All of them run on the main thread, except
+/// the ones for notifications and web requests, which Apple documents as safe on any thread.
+namespace desktop
+
+/// An Objective-C object or class. The app keeps its objects until it ends, so it does not track
+/// ownership; `text` and the other makers of short-lived objects autorelease.
+@derive(Copy)
+@repr(transparent) pub struct Obj { priv raw: u64 }
+
+pub extern service Ns {
+    fn class_named(name: std.ffi.CStr) -> Obj = "objc_getClass"
+    fn get_variable(o: Obj, name: std.ffi.CStr, mut out: u64) -> u64 = "object_getInstanceVariable"
+    fn set_variable(o: Obj, name: std.ffi.CStr, value: u64) -> u64 = "object_setInstanceVariable"
+    fn copy_bytes(to: u64, from: [u8]) -> u64 = "memcpy"
+
+    @objc("new") fn new(c: Obj) -> Obj
+    @objc("alloc") fn alloc(c: Obj) -> Obj
+    @objc("retain") fn retain(o: Obj) -> Obj
+    @objc("release") fn release(o: Obj)
+    @objc("autorelease") fn autorelease(o: Obj) -> Obj
+    @objc("performSelector:withObject:afterDelay:") fn perform_later(o: Obj, sel: objc.ObjcSel, arg: Option<Obj>, seconds: f64)
+
+    // Strings, lists and data
+    @objc("initWithBytes:length:encoding:") fn init_text(o: Obj, bytes: [u8], encoding: u64) -> Obj
+    @objc("UTF8String") fn utf8(o: Obj) -> Option<str>
+    @objc("description") fn description(o: Obj) -> Obj
+    @objc("UUIDString") fn uuid_string(o: Obj) -> Obj
+    @objc("count") fn count(list: Obj) -> u64
+    @objc("objectAtIndex:") fn at(list: Obj, i: u64) -> Obj
+    @objc("objectForKey:") fn get(map: Obj, key: Obj) -> Option<Obj>
+    @objc("setObject:forKey:") fn put(map: Obj, value: Obj, key: Obj)
+    @objc("writeToFile:atomically:") fn write_file(d: Obj, path: Obj, atomically: bool) -> bool
+    @objc("URLWithString:") fn url(c: Obj, s: Obj) -> Option<Obj>
+    @objc("absoluteString") fn absolute(url: Obj) -> Option<Obj>
+
+    // Bundle, workspace and login item
+    @objc("mainBundle") fn main_bundle(c: Obj) -> Obj
+    @objc("bundleIdentifier") fn bundle_id(b: Obj) -> Option<Obj>
+    @objc("executablePath") fn executable(b: Obj) -> Option<Obj>
+    @objc("resourcePath") fn resources(b: Obj) -> Option<Obj>
+    @objc("sharedWorkspace") fn workspace(c: Obj) -> Obj
+    @objc("openURL:") fn open_url(w: Obj, url: Obj) -> bool
+    @objc("defaultCenter") fn default_center(c: Obj) -> Obj
+    @objc("addObserver:selector:name:object:") fn observe(center: Obj, who: Obj, sel: objc.ObjcSel, name: Obj, from: Option<Obj>)
+    @objc("postNotificationName:object:userInfo:deliverImmediately:") fn post(center: Obj, name: Obj, from: Option<Obj>, info: Option<Obj>, now: bool)
+    @objc("mainAppService") fn login_service(c: Obj) -> Obj
+    @objc("status") fn login_status(s: Obj) -> i64
+    @objc("registerAndReturnError:") fn login_register(s: Obj, error: Option<Obj>) -> bool
+    @objc("unregisterAndReturnError:") fn login_unregister(s: Obj, error: Option<Obj>) -> bool
+    @objc("sharedAppleEventManager") fn apple_events(c: Obj) -> Obj
+    @objc("currentAppleEvent") fn current_apple_event(m: Obj) -> Option<Obj>
+    @objc("paramDescriptorForKeyword:") fn event_param(e: Obj, key: u32) -> Option<Obj>
+    @objc("enumCodeValue") fn event_code(d: Obj) -> u32
+
+    // Application and menus
+    @objc("sharedApplication") fn app(c: Obj) -> Obj
+    @objc("setDelegate:") fn set_delegate(o: Obj, to: Obj)
+    @objc("setActivationPolicy:") fn set_policy(app: Obj, policy: i64) -> bool
+    @objc("activateIgnoringOtherApps:") fn activate(app: Obj, force: bool)
+    @objc("run") fn run(app: Obj)
+    @objc("setMainMenu:") fn set_main_menu(app: Obj, menu: Obj)
+    @objc("setWindowsMenu:") fn set_windows_menu(app: Obj, menu: Obj)
+    @objc("orderFrontStandardAboutPanelWithOptions:") fn about(app: Obj, options: Obj)
+    @objc("initWithTitle:") fn init_menu(m: Obj, title: Obj) -> Obj
+    @objc("initWithTitle:action:keyEquivalent:") fn init_item(i: Obj, title: Obj, action: Option<objc.ObjcSel>, key: Obj) -> Obj
+    @objc("separatorItem") fn separator(c: Obj) -> Obj
+    @objc("addItem:") fn add_item(menu: Obj, item: Obj)
+    @objc("setSubmenu:") fn set_submenu(item: Obj, menu: Obj)
+    @objc("setAutoenablesItems:") fn set_autoenable(menu: Obj, on: bool)
+    @objc("setEnabled:") fn set_enabled(item: Obj, on: bool)
+    @objc("setState:") fn set_state(item: Obj, state: i64)
+    @objc("setTag:") fn set_tag(item: Obj, tag: i64)
+    @objc("tag") fn tag(item: Obj) -> i64
+    @objc("setTarget:") fn set_target(item: Obj, to: Obj)
+    @objc("setRepresentedObject:") fn set_represented(item: Obj, o: Obj)
+    @objc("representedObject") fn represented(item: Obj) -> Option<Obj>
+    @objc("setKeyEquivalentModifierMask:") fn set_modifiers(item: Obj, mask: u64)
+
+    // Menu bar crate
+    @objc("systemStatusBar") fn status_bar(c: Obj) -> Obj
+    @objc("statusItemWithLength:") fn status_item(bar: Obj, length: f64) -> Obj
+    @objc("button") fn button(item: Obj) -> Obj
+    @objc("setMenu:") fn set_menu(item: Obj, menu: Obj)
+    @objc("setImage:") fn set_image(button: Obj, image: Obj)
+    @objc("setImagePosition:") fn set_image_position(button: Obj, position: u64)
+    @objc("setTitle:") fn set_title(o: Obj, title: Obj)
+    @objc("title") fn title(o: Obj) -> Obj
+    @objc("setToolTip:") fn set_tooltip(o: Obj, text: Obj)
+    @objc("setFont:") fn set_font(o: Obj, font: Obj)
+    @objc("monospacedDigitSystemFontOfSize:weight:") fn digit_font(c: Obj, size: f64, weight: f64) -> Obj
+    @objc("systemFontSize") fn font_size(c: Obj) -> f64
+    @objc("initWithSize:") fn init_image(i: Obj, move size: objc.CgSize) -> Obj
+    @objc("addRepresentation:") fn add_rep(image: Obj, rep: Obj)
+    @objc("setTemplate:") fn set_template(image: Obj, on: bool)
+    @objc("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:")
+    fn init_bitmap(rep: Obj, planes: Option<Obj>, wide: i64, high: i64, bits: i64, samples: i64, alpha: bool, planar: bool, space: Obj, row: i64, pixel: i64) -> Obj
+    @objc("bitmapData") fn bitmap_data(rep: Obj) -> u64
+    @objc("setSize:") fn set_size(rep: Obj, move size: objc.CgSize)
+    @objc("representationUsingType:properties:") fn encode_bitmap(rep: Obj, kind: u64, properties: Obj) -> Option<Obj>
+    @objc("TIFFRepresentation") fn tiff(image: Obj) -> Option<Obj>
+    @objc("imageRepWithData:") fn rep_from_data(c: Obj, data: Obj) -> Option<Obj>
+
+    // Screens, window and views
+    @objc("screens") fn screens(c: Obj) -> Obj
+    @objc("frame") fn frame(o: Obj) -> objc.CgRect
+    @objc("bounds") fn bounds(o: Obj) -> objc.CgRect
+    @objc("visibleFrame") fn work_area(screen: Obj) -> objc.CgRect
+    @objc("initWithContentRect:styleMask:backing:defer:") fn init_window(w: Obj, move rect: objc.CgRect, style: u64, backing: u64, later: bool) -> Obj
+    @objc("setFrame:display:") fn set_window_frame(w: Obj, move rect: objc.CgRect, display: bool)
+    @objc("setFrame:") fn set_frame(v: Obj, move rect: objc.CgRect)
+    @objc("setFrameOrigin:") fn set_origin(v: Obj, move at: objc.CgPoint)
+    @objc("setMinSize:") fn set_min_size(w: Obj, move size: objc.CgSize)
+    @objc("center") fn center(w: Obj)
+    @objc("setReleasedWhenClosed:") fn set_released_when_closed(w: Obj, on: bool)
+    @objc("setTitlebarAppearsTransparent:") fn set_clear_titlebar(w: Obj, on: bool)
+    @objc("setTitleVisibility:") fn set_title_visibility(w: Obj, v: i64)
+    @objc("setBackgroundColor:") fn set_background(w: Obj, color: Obj)
+    @objc("colorWithSRGBRed:green:blue:alpha:") fn color(c: Obj, r: f64, g: f64, b: f64, a: f64) -> Obj
+    @objc("standardWindowButton:") fn window_button(w: Obj, which: u64) -> Option<Obj>
+    @objc("superview") fn superview(v: Obj) -> Option<Obj>
+    @objc("styleMask") fn style(w: Obj) -> u64
+    @objc("isVisible") fn is_visible(w: Obj) -> bool
+    @objc("isKeyWindow") fn is_key(w: Obj) -> bool
+    @objc("isMiniaturized") fn is_miniaturized(w: Obj) -> bool
+    @objc("deminiaturize:") fn deminiaturize(w: Obj, sender: Option<Obj>)
+    @objc("orderBack:") fn show_back(w: Obj, sender: Option<Obj>)
+    @objc("makeKeyAndOrderFront:") fn show(w: Obj, sender: Option<Obj>)
+    @objc("orderOut:") fn hide(w: Obj, sender: Option<Obj>)
+    @objc("performZoom:") fn zoom(w: Obj, sender: Option<Obj>)
+    @objc("performWindowDragWithEvent:") fn drag(w: Obj, event: Obj)
+    @objc("clickCount") fn clicks(event: Obj) -> i64
+    @objc("window") fn window_of(v: Obj) -> Option<Obj>
+    @objc("contentView") fn content_view(w: Obj) -> Obj
+    @objc("initWithFrame:") fn init_view(v: Obj, move rect: objc.CgRect) -> Obj
+    @objc("addSubview:") fn add_subview(v: Obj, child: Obj)
+    @objc("setAutoresizingMask:") fn set_autoresize(v: Obj, mask: u64)
+
+    // Web view
+    @objc("userContentController") fn content_controller(config: Obj) -> Obj
+    @objc("initWithSource:injectionTime:forMainFrameOnly:") fn init_script(s: Obj, source: Obj, time: i64, main_only: bool) -> Obj
+    @objc("addUserScript:") fn add_script(c: Obj, script: Obj)
+    @objc("initWithFrame:configuration:") fn init_web(v: Obj, move rect: objc.CgRect, config: Obj) -> Obj
+    @objc("setNavigationDelegate:") fn set_navigation(v: Obj, to: Obj)
+    @objc("setUIDelegate:") fn set_ui(v: Obj, to: Obj)
+    @objc("setUnderPageBackgroundColor:") fn set_under_color(v: Obj, color: Obj)
+    @objc("setInspectable:") fn set_inspectable(v: Obj, on: bool)
+    @objc("loadRequest:") fn load(v: Obj, request: Obj) -> Option<Obj>
+    @objc("evaluateJavaScript:completionHandler:") fn run_script(v: Obj, source: Obj, done: Option<Obj>)
+    @objc("pageZoom") fn page_zoom(v: Obj) -> f64
+    @objc("setPageZoom:") fn set_page_zoom(v: Obj, zoom: f64)
+    @objc("request") fn request_of(action: Obj) -> Obj
+    @objc("URL") fn request_url(request: Obj) -> Option<Obj>
+    @objc("targetFrame") fn target_frame(action: Obj) -> Option<Obj>
+    @objc("takeSnapshotWithConfiguration:completionHandler:") fn snapshot(v: Obj, config: Option<Obj>, done: objc.OnceBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
+
+    // Web requests
+    @objc("requestWithURL:") fn request(c: Obj, url: Obj) -> Obj
+
+    // Notifications
+    @objc("currentNotificationCenter") fn notification_center(c: Obj) -> Obj
+    @objc("requestAuthorizationWithOptions:completionHandler:") fn authorize(c: Obj, options: u64, done: objc.OnceBlock<fn(bool, Option<Obj>) -> ()>)
+    @objc("addNotificationRequest:withCompletionHandler:") fn notify(c: Obj, request: Obj, done: objc.OnceBlock<fn(Option<Obj>) -> ()>)
+    @objc("requestWithIdentifier:content:trigger:") fn notification_request(c: Obj, id: Obj, content: Obj, trigger: Option<Obj>) -> Obj
+    @objc("setSubtitle:") fn set_subtitle(n: Obj, text: Obj)
+    @objc("setBody:") fn set_text(n: Obj, text: Obj)
+    @objc("setSound:") fn set_sound(n: Obj, sound: Obj)
+    @objc("setUserInfo:") fn set_info(n: Obj, info: Obj)
+    @objc("soundNamed:") fn sound(c: Obj, name: Obj) -> Obj
+    @objc("notification") fn notification_of(response: Obj) -> Obj
+    @objc("request") fn notification_request_of(n: Obj) -> Obj
+    @objc("content") fn notification_content(r: Obj) -> Obj
+    @objc("userInfo") fn info(n: Obj) -> Option<Obj>
+    @objc("actionIdentifier") fn action_id(response: Obj) -> Obj
+
+    @objc_block("once") fn on_snapshot(f: (Option<Obj>, Option<Obj>) -> ()) -> objc.OnceBlock<fn(Option<Obj>, Option<Obj>) -> ()>
+    @objc_block("once") fn on_answer(f: (bool, Option<Obj>) -> ()) -> objc.OnceBlock<fn(bool, Option<Obj>) -> ()>
+    @objc_block("once") fn on_done(f: Option<Obj> -> ()) -> objc.OnceBlock<fn(Option<Obj>) -> ()>
+}
+
+/// An autoreleased `NSString`.
+pub fn text(s: str) -> Obj needs { Ns } {
+    Ns.autorelease(Ns.init_text(Ns.alloc(Ns.class_named(c"NSString")), std.bytes.of_str(s), 4))
+}
+
+pub fn text_of(o: Option<Obj>) -> str needs { Ns } {
+    let .Some(s) = o else { return "" }
+    Ns.utf8(s) ?? ""
+}
+
+pub fn new_map() -> Obj needs { Ns } { Ns.autorelease(Ns.new(Ns.class_named(c"NSMutableDictionary"))) }
+
+pub fn describe(error: Option<Obj>) -> str needs { Ns } {
+    let .Some(e) = error else { return "unknown error" }
+    text_of(.Some(Ns.description(e)))
+}
+
+pub fn open_outside(url: str) needs { Ns } {
+    if Ns.url(Ns.class_named(c"NSURL"), text(url)) is .Some(link) {
+        let _ = Ns.open_url(Ns.workspace(Ns.class_named(c"NSWorkspace")), link)
+    }
+}
+
+/// A bitmap of 8-bit RGBA, drawn `points` wide and high. Empty `pixels` leave it clear.
+pub fn bitmap(side: u64, points: f64, pixels: [u8]) -> Obj needs { Ns } {
+    let n = side.to_i64()
+    let rep = Ns.init_bitmap(Ns.alloc(Ns.class_named(c"NSBitmapImageRep")), .None, n, n, 8, 4, true, false, text("NSDeviceRGBColorSpace"), n * 4, 32)
+    if pixels.len() == side * side * 4 { let _ = Ns.copy_bytes(Ns.bitmap_data(rep), pixels) }
+    Ns.set_size(rep, objc.CgSize.new(points, points))
+    rep
+}
+
+/// Writes `rep` as a PNG file. Answers whether it could.
+pub fn write_png(rep: Obj, path: str) -> bool needs { Ns } {
+    let .Some(png) = Ns.encode_bitmap(rep, 4, new_map()) else { return false }
+    Ns.write_file(png, text(path), true)
+}

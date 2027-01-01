@@ -1,0 +1,25 @@
+/// What `public/village.js` does for the module.
+namespace scene
+
+/// The page around the picture. Elements are numbers from a table of the page.
+pub extern service Page {
+    /// Shows a picture of `w` x `h` pixels, each `zoom` device pixels wide.
+    fn show(pixels: [u32], w: u32, h: u32, zoom: u32) = "page_show"
+
+    fn element(id: [u8]) -> u32 = "page_element"
+    /// Adds an element to the label layer.
+    fn label() -> u32 = "page_label"
+    fn html(element: u32, html: [u8]) = "page_html"
+    fn attr(element: u32, name: [u8], value: [u8]) = "page_attr"
+    fn remove_attr(element: u32, name: [u8]) = "page_removeAttr"
+    /// Puts the middle of the bottom edge of a label at a point, in CSS pixels.
+    fn place(element: u32, x: f32, y: f32) = "page_place"
+    fn remove(element: u32) = "page_remove"
+
+    fn listen(url: [u8]) = "page_listen"
+    /// Sends a request. Its answer comes back as the event `event`.
+    fn post(url: [u8], body: [u8], event: [u8]) = "page_post"
+    fn store(key: [u8], value: [u8]) = "page_store"
+    fn set_param(name: [u8], value: [u8]) = "page_setParam"
+    fn warn(text: [u8]) = "page_warn"
+}

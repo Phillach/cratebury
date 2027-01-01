@@ -1,0 +1,9 @@
+/// What the website needs from the village: the demo fleet without a server, and the pictures. Compiled to WebAssembly.
+Package {
+    name: "site"
+    entry: "site.root"
+    deps: [Dep { name: "fleet", caps: [.Clock, .Env, .Fs, .Process] }, Dep { name: "model" }, Dep { name: "pixel" }]
+    // The demo uses none of these, but its package needs them to read the real agents.
+    caps: [.Clock, .Env, .Fs, .Process]
+    ffi: Ffi { symbols: ["site_*"] }
+}

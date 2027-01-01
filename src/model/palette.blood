@@ -1,0 +1,149 @@
+/// The colors of the village, the color and title of each crate, and the place that it goes to.
+namespace model
+
+pub const INK: u32 = 0x1b2a33
+pub const PAPER: u32 = 0xfbfaf0
+pub const STRAW: u32 = 0xffd548
+
+/// The flag colors of the worktrees, in order.
+pub const FLAG_COLORS: [u32; 8] = [0xffffff, 0xff6f91, 0x5cc8ff, 0xffd548, 0xb98cff, 0x62d98b, 0xff8a3c, 0x51656a]
+
+/// The three tones of the planks of a crate, `0xRRGGBB` in sRGB.
+@derive(Copy, Eq, Show)
+pub struct Livery { pub light: u32, pub body: u32, pub dark: u32 }
+
+/// For agents whose main session is not in the village.
+pub const PLAIN: Livery = Livery { light: 0xb8c0c2, body: 0x87959a, dark: 0x5a686e }
+
+/// One for each main session, in an order that keeps neighbors different.
+priv const LIVERIES: [Livery; 10] = [
+    Livery { light: 0x7db7f2, body: 0x3f7fd0, dark: 0x28539a }, Livery { light: 0xffb765, body: 0xea8429, dark: 0xa8551a },
+    Livery { light: 0x74cf9a, body: 0x2f9163, dark: 0x1c5f48 }, Livery { light: 0xc99be6, body: 0x8c58b4, dark: 0x5c3880 },
+    Livery { light: 0xffa3b8, body: 0xdd6489, dark: 0x97395e }, Livery { light: 0x7fe0dc, body: 0x2b9a98, dark: 0x1b6468 },
+    Livery { light: 0xf09080, body: 0xc2483a, dark: 0x842c2c }, Livery { light: 0xe8cf6a, body: 0xb8912a, dark: 0x7a5c1c },
+    Livery { light: 0xa9bccb, body: 0x62788a, dark: 0x40505f }, Livery { light: 0xc3dc7c, body: 0x7f9c3a, dark: 0x536a26 },
+]
+
+/// Gives each main session a color that it keeps, and that its agents share.
+pub struct SessionColors { priv taken: Vec<(str, u64)> = Vec.new() }
+
+pub fn SessionColors.new() -> SessionColors { SessionColors {} }
+
+/// Frees the colors of sessions that left, and gives free ones to new sessions. When all are taken, they repeat.
+pub fn SessionColors.update(mut c: SessionColors, members: [Member]) {
+    let kept: Vec<(str, u64)> = Vec.new()
+    for entry in c.taken {
+        for m in members {
+            if m.kind == Role.Mayor && m.id == entry.0 { kept.push((entry.0.clone(), entry.1)); break }
+        }
+    }
+    c.taken = move kept
+    for m in members {
+        if m.kind != Role.Mayor || c.slot(m.id) is .Some(_) { continue }
+        let slot = c.taken.len() % LIVERIES.len()
+        for i in 0..LIVERIES.len() {
+            let free = true
+            for entry in c.taken { if entry.1 == i { free = false } }
+            if free { slot = i; break }
+        }
+        c.taken.push((m.id.clone(), slot))
+    }
+}
+
+priv fn SessionColors.slot(c: SessionColors, session: str) -> Option<u64> {
+    for entry in c.taken { if entry.0 == session { return .Some(entry.1) } }
+    .None
+}
+
+pub fn SessionColors.of(c: SessionColors, m: Member) -> Livery {
+    let slot: Option<u64> = if m.kind == Role.Mayor { c.slot(m.id) } else if m.parent_id is .Some(id) { c.slot(id) } else { .None }
+    if slot is .Some(i) { LIVERIES[i] } else { PLAIN }
+}
+
+/// `data-miner` becomes `Data miner`.
+priv fn role_title(agent_type: str) -> str {
+    if agent_type.is_empty() { return "Agent" }
+    let title = agent_type.replace("-", " ").replace("_", " ")
+    let first = title.byte(0)
+    if first < 'a' || first > 'z' { return title }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(first - 32)
+    out.push_str(title[1..])
+    out.to_str() ?? title
+}
+
+/// The longest title, in characters.
+priv const TITLE_CHARS: u64 = 40
+
+/// What the crate works on: its task, or its name when it has no task.
+pub fn Member.title(m: Member) -> str {
+    let text = m.description.trim()
+    if !text.is_empty() { return shorten(text, TITLE_CHARS) }
+    if !m.name.is_empty() { shorten(m.name, TITLE_CHARS) } else { m.subtitle() }
+}
+
+/// Who does it: the name of a main session, or the type of an agent.
+pub fn Member.subtitle(m: Member) -> str {
+    if m.kind == Role.Mayor { return if m.name.is_empty() { "Main session" } else { m.name.clone() } }
+    match m.agent_type {
+        // The default types of Claude Code and omp say nothing.
+        "general-purpose" | "task" => "Agent"
+        _ => role_title(m.agent_type)
+    }
+}
+
+/// The first `max` characters of `text`, with an ellipsis when it is longer.
+priv fn shorten(text: str, max: u64) -> str requires max > 0 {
+    let at: u64 = 0
+    let count: u64 = 0
+    let cut: u64 = 0
+    while at < text.len() {
+        if count == max - 1 { cut = at }
+        if count == max { return "${text[..cut].trim()}…" }
+        at += 1
+        while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+        count += 1
+    }
+    text.clone()
+}
+
+/// Places stand for a stage of the work, so they fit every agent and tool.
+@derive(Copy, Eq, Hash, Show)
+pub enum Place {
+    /// Explore: read, search, look on the web.
+    Library,
+    /// Make: edit files.
+    Workshop,
+    /// Run: commands and scripts.
+    Mill,
+    /// Check: test, lint, build.
+    Greenhouse,
+    /// Deliver: git and GitHub.
+    Post,
+    /// Coordinate: plan, start agents, or wait for your next message.
+    Plaza,
+    /// Needs you: a question or a permission.
+    Board,
+    /// Rest: no activity.
+    Inn,
+}
+
+pub fn Activity.place(a: Activity) -> Place {
+    match a {
+        .Read | .Web => .Library
+        .Edit => .Workshop
+        .Shell => .Mill
+        .Test => .Greenhouse
+        .Git => .Post
+        .Delegate | .Think => .Plaza
+    }
+}
+
+pub fn Member.place(m: Member) -> Place {
+    match m.status {
+        .Asking => .Board
+        .Running => if m.current is .Some(step) { step.kind.place() } else { .Plaza }
+        .Pending => .Inn
+        .Succeeded | .Failed => .Plaza
+    }
+}

@@ -1,0 +1,98 @@
+/// The roads between the places, and where the crates stand.
+namespace pixel
+
+/// A point of the village, in pixels.
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: f64, pub y: f64 }
+
+fn pt(x: f64, y: f64) -> Point { Point { x, y } }
+fn Point.distance(a: Point, b: Point) -> f64 { std.f64.hypot(a.x - b.x, a.y - b.y) }
+
+/// The corners of the roads. The first nine go around the square.
+priv const NODES: [Point; 21] = [
+    Point { x: 236.0, y: 140.0 }, Point { x: 264.0, y: 140.0 }, Point { x: 324.0, y: 140.0 }, Point { x: 324.0, y: 156.0 }, Point { x: 324.0, y: 176.0 }
+    Point { x: 324.0, y: 208.0 }, Point { x: 280.0, y: 208.0 }, Point { x: 236.0, y: 208.0 }, Point { x: 236.0, y: 176.0 }
+    Point { x: 168.0, y: 106.0 }, Point { x: 168.0, y: 176.0 }, Point { x: 264.0, y: 102.0 }, Point { x: 350.0, y: 156.0 }, Point { x: 350.0, y: 94.0 }
+    Point { x: 436.0, y: 176.0 }, Point { x: 436.0, y: 154.0 }, Point { x: 280.0, y: 254.0 }, Point { x: 384.0, y: 254.0 }, Point { x: 384.0, y: 248.0 }
+    Point { x: 168.0, y: 254.0 }, Point { x: 168.0, y: 248.0 },
+]
+
+/// Pairs of corners with a straight road between them.
+priv const ROADS: [(u64, u64); 21] = [
+    (0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 0)
+    (8, 10), (10, 9), (1, 11), (3, 12), (12, 13), (4, 14), (14, 15), (6, 16), (16, 17), (17, 18), (16, 19), (19, 20),
+]
+
+/// The roads that are drawn on the grass. The others are on the paving of the square.
+fn grass_roads() -> Vec<(u64, u64)> { ROADS[9..].to_vec() }
+fn node(i: u64) -> Point { NODES[i] }
+
+/// Whether a point is on the middle of a road, or on the square.
+fn on_road(p: Point) -> bool {
+    if p.x > 226.0 && p.x < 334.0 && p.y > 134.0 && p.y < 220.0 { return true }
+    for (a, b) in ROADS {
+        let (q, r) = (NODES[a], NODES[b])
+        let dx = std.f64.max(std.f64.max(std.f64.min(q.x, r.x) - p.x, p.x - std.f64.max(q.x, r.x)), 0.0)
+        let dy = std.f64.max(std.f64.max(std.f64.min(q.y, r.y) - p.y, p.y - std.f64.max(q.y, r.y)), 0.0)
+        if dx <= 6.0 && dy <= 6.0 { return true }
+    }
+    false
+}
+
+/// Where the crates of a place stand, the best spot first. All crates can come and go when every spot is taken.
+fn slots(place: model.Place) -> Vec<Point> {
+    let d = door(place)
+    let front: Vec<f64> = match place {
+        .Library => [0.0, -20.0, 20.0, -40.0]
+        .Post => [0.0, -20.0, 20.0, -40.0, 40.0]
+        .Workshop => [0.0, -20.0, 20.0, 40.0]
+        .Greenhouse => [0.0, -20.0, 20.0, 40.0]
+        .Mill => [0.0, -20.0, 20.0, -40.0, -60.0]
+        .Inn => [0.0, -20.0, 20.0, -40.0, 40.0, 60.0]
+        .Plaza => [0.0, -24.0, 24.0, -48.0, 48.0]
+        .Board => [0.0, 20.0, -20.0]
+    }
+    let out = [pt(d.x + x, d.y) for x in front]
+    let more: Vec<Point> = match place {
+        // Ways stay free between these and the others.
+        .Library => [pt(148.0, 150.0), pt(128.0, 150.0)]
+        .Greenhouse => [pt(372.0, 138.0)]
+        .Post => [pt(456.0, 198.0), pt(476.0, 198.0)]
+        .Plaza => [pt(240.0, 190.0), pt(320.0, 190.0)]
+        _ => []
+    }
+    for p in more { out.push(p) }
+    out
+}
+
+const PLACES: [model.Place; 8] = [.Library, .Workshop, .Mill, .Greenhouse, .Post, .Plaza, .Board, .Inn]
+
+fn all_slots() -> Vec<Point> {
+    let out: Vec<Point> = []
+    for place in PLACES { for p in slots(place) { out.push(p) } }
+    out
+}
+
+/// Whether a crate at `p` would be in the way of a spot.
+fn near_slot(p: Point) -> bool {
+    for place in PLACES {
+        for s in slots(place) {
+            if std.f64.abs(s.x - p.x) < 38.0 && std.f64.abs(s.y - p.y) < 42.0 { return true }
+        }
+    }
+    false
+}
+
+/// Where the first crate stands in front of a house.
+fn door(place: model.Place) -> Point {
+    match place {
+        .Library => pt(168.0, 106.0)
+        .Workshop => pt(264.0, 102.0)
+        .Mill => pt(384.0, 248.0)
+        .Greenhouse => pt(350.0, 94.0)
+        .Post => pt(436.0, 154.0)
+        .Inn => pt(168.0, 248.0)
+        .Plaza => pt(280.0, 212.0)
+        .Board => pt(244.0, 146.0)
+    }
+}

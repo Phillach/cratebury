@@ -1,0 +1,61 @@
+/// The HTML that the page shows now, so that only changes go to the browser.
+namespace scene
+
+/// An element of `index.html`.
+pub struct Node { priv element: u32, priv html: str = "", priv hidden: bool }
+
+pub fn Node.find(id: str, hidden: bool) -> Node needs { Page } { Node { element: Page.element(id), hidden } }
+
+/// Replaces the content when it is different, which keeps the focus and the scroll position otherwise.
+pub fn Node.fill(mut n: Node, move html: str) needs { Page } {
+    if n.html == html { return }
+    Page.html(n.element, html)
+    n.html = move html
+}
+
+pub fn Node.show(mut n: Node, on: bool) needs { Page } {
+    if n.hidden != on { return }
+    n.hidden = !on
+    if on { Page.remove_attr(n.element, "hidden") } else { Page.attr(n.element, "hidden", "") }
+}
+
+/// Fills the element, and hides it when it has no content.
+pub fn Node.fill_or_hide(mut n: Node, move html: str) needs { Page } {
+    n.show(!html.is_empty())
+    n.fill(move html)
+}
+
+pub fn Node.attr(n: Node, name: str, value: str) needs { Page } { Page.attr(n.element, name, value) }
+pub fn Node.remove_attr(n: Node, name: str) needs { Page } { Page.remove_attr(n.element, name) }
+
+/// A label above a point of the village, in CSS pixels.
+pub struct Label { pub key: str, pub class: str, pub html: str, pub x: f32, pub y: f32 }
+
+priv struct Tag { label: Label, element: u32, used: bool }
+
+pub struct Tags { priv tags: Vec<Tag> = Vec.new() }
+
+/// Makes the labels of the page the same as `labels`.
+pub fn Tags.update(mut t: Tags, move labels: Vec<Label>) needs { Page } {
+    for tag in mut t.tags { tag.used = false }
+    for l in move labels {
+        if (t.tags.find_index { tag => tag.label.key == l.key }) is .Some(i) {
+            let old = t.tags[i].label
+            if old.class != l.class { Page.attr(t.tags[i].element, "class", l.class) }
+            if old.html != l.html { Page.html(t.tags[i].element, l.html) }
+            if old.x != l.x || old.y != l.y { Page.place(t.tags[i].element, l.x, l.y) }
+            t.tags[i].label = move l
+            t.tags[i].used = true
+            continue
+        }
+        let element = Page.label()
+        Page.attr(element, "class", l.class)
+        Page.html(element, l.html)
+        Page.place(element, l.x, l.y)
+        t.tags.push(Tag { label: move l, element, used: true })
+    }
+    for tag in t.tags {
+        if !tag.used { Page.remove(tag.element) }
+    }
+    t.tags.retain { tag => tag.used }
+}

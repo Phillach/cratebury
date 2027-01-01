@@ -1,0 +1,130 @@
+{
+  "library": [
+    64,
+    56
+  ],
+  "library-night": [
+    64,
+    56
+  ],
+  "workshop": [
+    64,
+    56
+  ],
+  "workshop-night": [
+    64,
+    56
+  ],
+  "mill": [
+    88,
+    60
+  ],
+  "mill-night": [
+    88,
+    60
+  ],
+  "post": [
+    64,
+    56
+  ],
+  "post-night": [
+    64,
+    56
+  ],
+  "inn": [
+    64,
+    56
+  ],
+  "inn-night": [
+    64,
+    56
+  ],
+  "greenhouse": [
+    74,
+    49
+  ],
+  "greenhouse-night": [
+    74,
+    49
+  ],
+  "grass": [
+    128,
+    128
+  ],
+  "grass-night": [
+    128,
+    128
+  ],
+  "road": [
+    18,
+    128
+  ],
+  "road-night": [
+    18,
+    128
+  ],
+  "walker": [
+    16,
+    19
+  ],
+  "walker-night": [
+    16,
+    19
+  ],
+  "tree-0": [
+    32,
+    39
+  ],
+  "tree-0-night": [
+    32,
+    39
+  ],
+  "pine-0": [
+    32,
+    39
+  ],
+  "pine-0-night": [
+    32,
+    39
+  ],
+  "tree-1": [
+    32,
+    39
+  ],
+  "tree-1-night": [
+    32,
+    39
+  ],
+  "pine-1": [
+    32,
+    39
+  ],
+  "pine-1-night": [
+    32,
+    39
+  ],
+  "tree-2": [
+    32,
+    39
+  ],
+  "tree-2-night": [
+    32,
+    39
+  ],
+  "pine-2": [
+    32,
+    39
+  ],
+  "pine-2-night": [
+    32,
+    39
+  ],
+  "mayor-ask": [
+    16,
+    20
+  ],
+  "mayor-done": [
+    16,
+    19
+  ]
+}

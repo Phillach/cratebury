@@ -1,0 +1,158 @@
+/// What a tool call does, as an activity and as one line of text.
+namespace fleet
+
+/// The fields of a tool call that the village shows, with the names of Claude Code.
+@derive(Eq, Show)
+pub struct Input {
+    pub file: str = "",
+    pub command: str = "",
+    pub description: str = "",
+    pub pattern: str = "",
+    pub path: str = "",
+    pub query: str = "",
+    pub url: str = "",
+    pub agent: str = "",
+    pub skill: str = "",
+    /// The report of an agent that hands its work back.
+    pub message: str = "",
+    /// What the agent says that it does, in its own words.
+    pub intent: str = "",
+}
+
+pub fn classify(tool: str, command: str) -> model.Activity {
+    match tool {
+        "Read" | "Grep" | "Glob" | "LS" | "LSP" | "NotebookRead" | "ToolSearch" => .Read
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => .Edit
+        "WebFetch" | "WebSearch" => .Web
+        "Agent" | "Task" | "SendMessage" | "TaskStop" | "Skill" => .Delegate
+        "advisor" | "Wait" | "Todo" | "Ask" => .Think
+        "GitHub" | "GitLab" => .Git
+        "Debug" => .Test
+        "Bash" => classify_command(command)
+        _ => if tool.starts_with("mcp__") { .Web } else { .Shell }
+    }
+}
+
+priv const GIT_COMMANDS: [str; 2] = ["git", "gh"]
+priv const READ_COMMANDS: [str; 16] = [
+    "ls", "cat", "head", "tail", "rg", "grep", "find", "fd", "wc", "sed -n", "tree", "file", "stat", "less", "bat", "jq",
+]
+priv const SCRIPT_RUNNERS: [str; 5] = ["npm", "pnpm", "yarn", "bun", "npx"]
+priv const TEST_SCRIPTS: [str; 8] = ["test", "lint", "typecheck", "type-check", "build", "check", "format", "e2e"]
+priv const TEST_COMMANDS: [str; 25] = [
+    "jest", "vitest", "pytest", "rspec", "eslint", "biome", "tsc", "cargo test", "cargo build", "cargo clippy",
+    "go test", "go vet", "go build", "mix test", "mix compile", "mix credo", "xcodebuild", "swift test", "swift build",
+    "swiftlint", "playwright", "cypress", "ruff", "mypy", "make",
+]
+
+priv fn classify_command(command: str) -> model.Activity {
+    let line = without_cd(command)
+    let start = skip_spaces(line, 0)
+    if word_at(line, start, GIT_COMMANDS) { return .Git }
+    if word_at(line, start, READ_COMMANDS) { return .Read }
+    for at in start..line.len() {
+        if is_word(line, at) && (at == 0 || !is_word(line, at - 1)) && tests_at(line, at) { return .Test }
+    }
+    .Shell
+}
+
+priv fn tests_at(line: str, at: u64) -> bool {
+    if word_at(line, at, TEST_COMMANDS) { return true }
+    for runner in SCRIPT_RUNNERS {
+        if !std.text.matches_at(line, at, runner) { continue }
+        let gap = at + runner.len()
+        let script = skip_spaces(line, gap)
+        if script == gap { continue }
+        if word_at(line, script, TEST_SCRIPTS) { return true }
+        let after_run = script + 3
+        if std.text.matches_at(line, script, "run") && word_at(line, skip_spaces(line, after_run), TEST_SCRIPTS) {
+            return skip_spaces(line, after_run) > after_run
+        }
+    }
+    false
+}
+
+/// Whether one of `words` stands at `at` and ends there.
+priv fn word_at(line: str, at: u64, words: [str]) -> bool {
+    for word in words {
+        if std.text.matches_at(line, at, word) && !is_word(line, at + word.len()) { return true }
+    }
+    false
+}
+
+priv fn is_word(line: str, at: u64) -> bool {
+    at < line.len() && (std.text.is_ascii_alnum(line.byte(at)) || line.byte(at) == '_')
+}
+
+priv fn skip_spaces(line: str, from: u64) -> u64 {
+    if from >= line.len() { return line.len() }
+    std.text.skip_bytes(line, from) { b => std.text.is_ascii_space(b) }
+}
+
+/// The command after `cd <folder> &&`, which is the one that says what the step does.
+priv fn without_cd(command: str) -> view str from { command } {
+    let start = skip_spaces(command, 0)
+    let folder = skip_spaces(command, start + 2)
+    if !std.text.matches_at(command, start, "cd") || folder == start + 2 || folder >= command.len() { return command[0..] }
+    let quote = command.byte(folder)
+    if quote == '"' || quote == '\'' {
+        let close = std.text.find_byte_from(command, folder + 1) { b => b == quote }
+        if close is .Some(end) && joined_at(command, skip_spaces(command, end + 1)) is .Some(next) {
+            return command[next..]
+        }
+    }
+    let end = std.text.find_byte_from(command, folder) { b => std.text.is_ascii_space(b) } ?? command.len()
+    if joined_at(command, skip_spaces(command, end)) is .Some(next) { return command[next..] }
+    // `cd folder; command`, where the separator has no space before it.
+    let at = end
+    while at > folder + 1 {
+        at -= 1
+        if joined_at(command, at) is .Some(next) { return command[next..] }
+    }
+    command[0..]
+}
+
+/// Where the next command starts when `&&` or `;` stands at `at`.
+priv fn joined_at(command: str, at: u64) -> Option<u64> {
+    if std.text.matches_at(command, at, "&&") { return .Some(skip_spaces(command, at + 2)) }
+    if std.text.matches_at(command, at, ";") { return .Some(skip_spaces(command, at + 1)) }
+    .None
+}
+
+priv fn short_path(file: str, cwd: str, home: str) -> str {
+    if !cwd.is_empty() && file.starts_with("$cwd/") { return file[cwd.len() + 1..].clone() }
+    tilde(file, home)
+}
+
+/// One line for the speech bubble and the step history.
+pub fn describe(tool: str, input: Input, cwd: str, home: str) -> str {
+    if !input.intent.is_empty() { return clip(input.intent, 90) }
+    match tool {
+        "Read" => "Reads ${short_path(input.file, cwd, home)}"
+        "Edit" | "MultiEdit" | "NotebookEdit" => "Edits ${short_path(input.file, cwd, home)}"
+        "Write" => "Writes ${short_path(input.file, cwd, home)}"
+        "Grep" => "Searches for \"${clip(input.pattern, 40)}\""
+        "Glob" => "Finds ${clip(input.pattern, 50)}"
+        "LS" => "Lists ${short_path(input.path, cwd, home)}"
+        "Bash" => if input.description.is_empty() { clip("Runs ${input.command}", 90) } else { clip(input.description, 90) }
+        "WebSearch" => "Searches the web: ${clip(input.query, 60)}"
+        "WebFetch" => if host_of(input.url) is .Some(host) { "Reads $host" } else { "Reads a web page" }
+        "Agent" | "Task" => {
+            let agent: str = if input.agent.is_empty() { "an agent" } else { input.agent.clone() }
+            "Sends $agent: ${clip(input.description, 50)}"
+        }
+        "SendMessage" => "Sends a message to an agent"
+        "Skill" => "Uses the ${input.skill} skill"
+        "advisor" => "Asks the advisor"
+        "ToolSearch" => "Looks for tools"
+        _ => {
+            let name: str = if tool.starts_with("mcp__") { std.text.replace(tool[5..].clone(), "__", " ") } else { tool.clone() }
+            "Uses $name"
+        }
+    }
+}
+
+priv fn host_of(url: str) -> Option<str> {
+    let parsed: std.url.Url = std.url.parse(url) catch { std.Malformed { .. } => return .None }
+    some_text(parsed.host.clone())
+}

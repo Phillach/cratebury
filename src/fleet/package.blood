@@ -1,0 +1,7 @@
+/// Reads the agent sessions of this Mac (Claude Code, Pi and Rex) into one `model.State`.
+Package {
+    name: "fleet"
+    deps: [Dep { name: "model" }]
+    caps: [.Clock, .Env, .Fs, .Process]
+    test_caps: [.Scheduler]
+}

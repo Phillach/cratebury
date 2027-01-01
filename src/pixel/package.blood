@@ -1,0 +1,6 @@
+/// The village as pixel art: its pictures, its land, and the crates that live there. Pure.
+Package {
+    name: "pixel"
+    deps: [Dep { name: "model" }]
+    caps: []
+}

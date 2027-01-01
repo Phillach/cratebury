@@ -1,0 +1,75 @@
+namespace fleet
+
+test "a shell command is sorted by what it does" {
+    for (command, kind) in [
+        ("git status", model.Activity.Git)
+        ("  gh pr view 3", .Git)
+        ("github", .Shell)
+        ("ls -la", .Read)
+        ("sed -n 1,5p a", .Read)
+        ("sed -i s/a/b/ a", .Shell)
+        ("npm test", .Test)
+        ("pnpm  run  lint", .Test)
+        ("npm runtest", .Shell)
+        ("npm run testing", .Shell)
+        ("cd app && npm run type-check", .Test)
+        ("NODE_ENV=test yarn build", .Test)
+        ("cargo test --all", .Test)
+        ("cargo run", .Shell)
+        ("swiftlint", .Test)
+        ("remake", .Shell)
+        ("cd \"my folder\" && git push", .Git)
+        ("cd 'my folder' ; cat a", .Read)
+        ("cd app; git log", .Git)
+        ("cd app&& git log", .Git)
+        ("cd app", .Shell)
+        ("cd", .Shell)
+        ("cdgit", .Shell)
+        ("", .Shell)
+        ("é && make", .Test)
+    ] {
+        std.r#test.assert_eq(command, classify("Bash", command), kind)
+    }
+}
+
+test "every tool has a kind and a line" {
+    let home = "/home/me"
+    let input = Input {
+        file: "/work/src/a.ts", command: "ls  -l\n/tmp", pattern: "needle", path: "/home/me/docs", query: "blood"
+        url: "https://Example.com:8080/x", agent: "scout", skill: "pdf"
+    }
+    for (tool, kind, line) in [
+        ("Read", model.Activity.Read, "Reads src/a.ts")
+        ("NotebookEdit", .Edit, "Edits src/a.ts")
+        ("Write", .Edit, "Writes src/a.ts")
+        ("Grep", .Read, "Searches for \"needle\"")
+        ("Glob", .Read, "Finds needle")
+        ("LS", .Read, "Lists ~/docs")
+        ("Bash", .Read, "Runs ls -l /tmp")
+        ("WebSearch", .Web, "Searches the web: blood")
+        ("WebFetch", .Web, "Reads example.com")
+        ("Agent", .Delegate, "Sends scout: ")
+        ("Skill", .Delegate, "Uses the pdf skill")
+        ("advisor", .Think, "Asks the advisor")
+        ("mcp__github__list_issues", .Web, "Uses github list_issues")
+        ("Other", .Shell, "Uses Other")
+    ] {
+        assert classify(tool, input.command) == kind
+        std.r#test.assert_eq(tool, describe(tool, input, "/work", home), line)
+    }
+    assert describe("WebFetch", Input { url: "nothing" }, "", home) == "Reads a web page"
+    assert describe("Bash", Input { command: "x", description: "Checks it" }, "", home) == "Checks it"
+}
+
+test "a long text is cut by UTF-16 units and never inside a character" {
+    assert clip("  a \n b\u{a0}c ", 90) == "a b c"
+    assert clip("abcdef", 6) == "abcdef"
+    assert clip("abcdefg", 6) == "abcde…"
+    assert clip("ab😀😀😀", 6) == "ab😀…"
+}
+
+test "worktree paths sort like in a file list" {
+    let paths: Vec<str> = ["~/b", "/x", "~/B", "~/a-1", "~/a/1", "~/.t", "~/a"]
+    paths.sort_by { a, b => collate(a, b) }
+    assert std.text.join(paths, " ") == "/x ~/.t ~/a ~/a-1 ~/a/1 ~/b ~/B"
+}

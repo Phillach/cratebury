@@ -1,0 +1,74 @@
+namespace model
+
+priv fn member(kind: Role, status: Status) -> Member {
+    Member { id: "demo0", harness: .Omp, kind, agent_type: "code-scout", status }
+}
+
+test "a member uses the page's JSON names and survives a round trip" {
+    let m = Member {
+        current: .Some(Step { tool: "Read", kind: .Read, detail: "Reads \"a\"", at: .Some(5) })
+        rex: .Some(RexLink { session_id: "s", session_label: .None, block_id: "block:1" })
+        ..member(.Agent, .Running)
+    }
+    let text = std.json.encode(m)
+    for part in ["\"harness\":\"omp\"", "\"type\":\"code-scout\"", "\"projectId\":\"name:unknown\"", "\"kind\":\"read\"", "\"startedAt\":null"] {
+        assert text.contains(part)
+    }
+    assert std.json.decode<Member>(text)? == m
+}
+
+test "a title is the task, and the subtitle says who does it" {
+    let m = member(.Agent, .Running)
+    assert m.title() == "Code scout" && m.subtitle() == "Code scout"
+    m.description = "  Fix the login bug "
+    assert m.title() == "Fix the login bug"
+    m.agent_type = "general-purpose"
+    assert m.subtitle() == "Agent"
+    m.agent_type = "data_miner"
+    assert m.subtitle() == "Data miner"
+    let mayor = Member { name: "dusty-reef", ..member(.Mayor, .Running) }
+    assert mayor.title() == "dusty-reef" && mayor.subtitle() == "dusty-reef"
+}
+
+test "long titles are cut between characters" {
+    assert shorten("abcde", 5) == "abcde"
+    assert shorten("abcdef", 5) == "abcd…"
+    assert shorten("éééééé", 5) == "éééé…"
+    assert shorten("abc def", 5) == "abc…"
+}
+
+test "sessions keep different colors and share them with their agents" {
+    let colors = SessionColors {}
+    let a = Member { id: "a", ..member(.Mayor, .Running) }
+    let b = Member { id: "b", ..member(.Mayor, .Running) }
+    let child = Member { id: "c", parent_id: .Some("b"), ..member(.Agent, .Running) }
+    colors.update([a.clone(), b.clone(), child.clone()])
+    let of_b = colors.of(b)
+    assert colors.of(a) != of_b && colors.of(child) == of_b
+    assert colors.of(member(.Agent, .Running)) == PLAIN
+    colors.update([child.clone(), b.clone()])
+    assert colors.of(b) == of_b && colors.of(a) == PLAIN
+    let many: Vec<Member> = [Member { id: "s$i", ..member(.Mayor, .Running) } for i in 0..25u64]
+    colors.update(many)
+    for m in many { assert colors.of(m) != PLAIN }
+}
+
+test "each status and activity has its place" {
+    for kind in [Role.Mayor, .Agent] {
+        assert member(kind, .Asking).place() == Place.Board
+        assert member(kind, .Pending).place() == Place.Inn
+        assert member(kind, .Failed).place() == Place.Plaza
+        assert member(kind, .Running).place() == Place.Plaza
+    }
+    assert Activity.Web.place() == Place.Library
+    assert Activity.Shell.place() == Place.Mill
+    assert Activity.Edit.place() == Place.Workshop
+}
+
+test "the sleep time rounds to minutes and survives absurd timestamps" {
+    let asleep = Member { updated_at: .Some(0), ..member(.Agent, .Pending) }
+    assert asleep.bubble(150_000).text == "Resting. No activity for 3 min"
+    assert asleep.bubble(0).text == "Resting. No activity for 1 min"
+    let ancient = Member { updated_at: .Some(std.i64.MIN), ..member(.Agent, .Pending) }
+    assert ancient.bubble(std.i64.MAX).text.starts_with("Resting")
+}

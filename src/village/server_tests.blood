@@ -1,0 +1,192 @@
+namespace village
+
+priv layer Real = {
+    std.sys.Clock.Live, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess
+    std.tasks.PoolTasks
+}
+
+priv fn save(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// Runs `body` with the port of a server whose Rex shows the panes in `<folder>/panes.json`.
+// Inline, so that `body` can use `assert` while the server runs in a task.
+@inline
+priv fn with_server(body: (str, u16, Site) -> ()) -> bool
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let temp = std.r#test.TempDir.new()?
+    defer temp.close_quiet()
+    let dir: str = temp.path().clone()
+    save("$dir/rex", "#!/bin/sh\ncase \"$$*\" in *--json*) cat \"$dir/panes.json\" ;; esac\n", 0o755)?
+    save("$dir/panes.json", PI_PANE, 0o644)?
+    save("$dir/public/index.html", "<p>é</p>", 0o644)?
+    save("$dir/public/village.wasm", "wasm", 0o644)?
+    save("$dir/secret.txt", "secret", 0o644)?
+    let rex = fleet.Rex.new("$dir/rex", "$dir/none", ["PATH=/usr/bin:/bin"])
+    defer rex.close()
+    let (server, handle) = http.BoundServer.bind(server_config(0))?
+    defer handle.release()
+    let site = Site { public: "$dir/public", port: server.port(), demo_only: false, live: Feed.new(), demo: Feed.new() }
+    defer site.release()
+    let folders = fleet.Folders { home: dir.clone(), claude: "$dir/claude", pi: "$dir/pi" }
+    // A task can own the server only when it comes through a channel.
+    let servers: std.sync.Channel<http.BoundServer> = std.sync.Channel.new(1)
+    match move servers.try_send(move server) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => http.BoundServer.close(move item)
+        .Err(.Closed { item }) => http.BoundServer.close(move item)
+    }
+    let fault = scope {
+        let running = fork {
+            match (try servers.recv()) {
+                .Ok(bound) => serve(move bound, handle, site, rex, folders)
+                .Err(_) => "no server"
+            }
+        }
+        body(dir, site.port, site)
+        handle.shutdown()
+        running.join_ok()
+    }
+    servers.close_drain() { move unused => close_server(move unused) }
+    fault.is_empty()
+}
+
+priv fn close_server(move server: http.BoundServer) needs { std.sys.Net } { server.close() }
+
+priv const OWN_PAGE: str = "X-Cratebury: 1\n"
+priv const PI_PANE: str = r#"[{"session_id":"s1","block_id":"block:1","process":{"pid":101,"name":"pi"}}]"#
+priv const TWO_PANES: str = r#"[{"session_id":"s1","block_id":"block:1","process":{"pid":101,"name":"pi"}},{"session_id":"s2","block_id":"block:2","process":{"pid":102,"name":"claude"}}]"#
+
+priv fn dial(port: u16, request: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, request.replace("\n", "\r\n"))?
+    fd
+}
+
+/// Everything the server answers until it closes the connection, or nothing when the connection fails.
+priv fn ask(port: u16, request: str) -> str needs { std.sys.Net } {
+    let all = std.bytes.Bytes.new()
+    try {
+        let fd = dial(port, "${request}Connection: close\n\n")?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.shutdown_write(fd)?
+        while std.sys.Net.recv(fd, mut all)? > 0 {}
+    } catch { std.sys.IoError { .. } => return "" }
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+priv fn status_of(port: u16, target: str, host: str) -> str needs { std.sys.Net } {
+    let reply = ask(port, "GET $target HTTP/1.1\nHost: $host\n")
+    if reply.len() < 12 { reply } else { reply[9..12].clone() }
+}
+
+/// Reads until `mark` was seen `times` times.
+priv fn read_until(fd: std.os.Fd, mut seen: std.bytes.Bytes, mark: str, times: u64) -> bool needs { std.sys.Net } {
+    while std.text.count(std.text.from_utf8_lossy(seen.view_of()), mark) < times {
+        let count: u64 = std.sys.Net.recv(fd, mut seen) ?? 0
+        if count == 0 { return false }
+    }
+    true
+}
+
+test "malformed URLs get 400 and foreign hosts get 403, and the server goes on" {
+    provide { Real } {
+        assert with_server { _dir, port, _site =>
+            let own = "127.0.0.1:$port"
+            for (target, host, status) in [
+                ("/%ZZ", own.clone(), "400")
+                ("//", own.clone(), "400")
+                ("/%ff", own.clone(), "400")
+                ("/events", "evil.example:$port", "403")
+                ("/", "evil.example", "403")
+                ("/", "127.0.0.1", "403")
+                ("/%2e%2e/secret.txt", own.clone(), "403")
+                ("/missing", own.clone(), "404")
+                ("/", "localhost:$port", "200")
+                ("/", own.clone(), "200")
+            ] {
+                std.r#test.assert_eq("$target $host", status_of(port, target, host), status)
+            }
+        }?
+    }
+}
+
+test "files have their content type" {
+    provide { Real } {
+        assert with_server { _dir, port, _site =>
+            let page = ask(port, "GET /?demo HTTP/1.1\nHost: localhost:$port\n")
+            assert page.contains("Content-Type: text/html; charset=utf-8\r\n") && page.ends_with("\r\n\r\n<p>é</p>")
+            assert ask(port, "GET /village.wasm HTTP/1.1\nHost: localhost:$port\n").contains("Content-Type: application/wasm\r\n")
+        }?
+    }
+}
+
+test "only the page itself can focus a pane" {
+    provide { Real } {
+        assert with_server { _dir, port, _site =>
+            for (headers, body, status) in [
+                ("", r#"{"blockId":"block:1"}"#, "403")
+                ("X-Cratebury: 1\nOrigin: http://evil.example\n", r#"{"blockId":"block:1"}"#, "403")
+                (OWN_PAGE, "not json", "400")
+                (OWN_PAGE, r#"{"blockId":5}"#, "400")
+                (OWN_PAGE, r#"{"blockId":"block:"}"#, "400")
+                (OWN_PAGE, r#"{"blockId":"block:1; rm"}"#, "400")
+                (OWN_PAGE, r#"{"blockId":"block:9"}"#, "409")
+                ("X-Cratebury: 1\nOrigin: http://localhost:$port\n", r#"{"blockId":"block:1"}"#, "200")
+            ] {
+                let head = "POST /api/focus-pane HTTP/1.1\nHost: 127.0.0.1:$port\n${headers}Content-Length: ${body.len()}\n"
+                let reply: str = try {
+                    let fd = dial(port, "$head\n$body")?
+                    defer std.sys.Net.close_quiet(move fd)
+                    let seen = std.bytes.Bytes.new()
+                    let _ = std.sys.Net.recv(fd, mut seen)?
+                    std.text.from_utf8_lossy(seen.view_of())
+                } catch { std.sys.IoError { .. } => "no answer from the server" }
+                std.r#test.assert_eq("$headers $body", if reply.len() < 12 { reply.clone() } else { reply[9..12].clone() }, status)
+                if status == "409" { assert reply.ends_with(r#"{"ok":false,"error":"This session is closed, so there is no pane to go to."}"#) }
+                if status == "200" { assert reply.ends_with(r#"{"ok":true,"switched":false,"hint":"Open the Rex session \"\" to see the pane."}"#) }
+            }
+            assert status_of(port, "/api/focus-pane", "127.0.0.1:$port") == "403"
+        }?
+    }
+}
+
+test "every client of the stream gets the state and its changes, until it leaves" {
+    provide { Real } {
+        assert with_server { dir, port, site =>
+            try {
+                let request = "GET /events HTTP/1.1\nHost: 127.0.0.1:$port\n\n"
+                let first = dial(port, request)?
+                defer std.sys.Net.close_quiet(move first)
+                let second = dial(port, request)?
+                defer std.sys.Net.close_quiet(move second)
+                let one = std.bytes.Bytes.new()
+                let two = std.bytes.Bytes.new()
+                assert read_until(first, mut one, "event: fleet\ndata: ", 1) && read_until(second, mut two, "event: fleet\ndata: ", 1)
+                assert read_until(first, mut one, "\n\n\r\n", 1)
+                let text = std.text.from_utf8_lossy(one.view_of())
+                assert text.contains("Content-Type: text/event-stream\r\n") && text.contains("retry: 2000\n\n")
+                assert text.contains(r#""mode":"live""#) && text.contains(r#""id":"mayor:block:1""#) && !text.contains("block:2")
+                save("$dir/panes.json", TWO_PANES, 0o644)?
+                assert read_until(first, mut one, "mayor:block:2", 1) && read_until(second, mut two, "mayor:block:2", 1)
+            } catch { std.sys.IoError { .. } => assert false }
+            // Both clients are gone, so the poll loop has nothing to do.
+            let left = false
+            for _ in 0..200 {
+                if site.live.clients() == 0 {
+                    left = true
+                    break
+                }
+                // A request makes the server notice the closed connections.
+                let _ = status_of(port, "/", "127.0.0.1:$port")
+            }
+            assert left
+        }?
+    }
+}

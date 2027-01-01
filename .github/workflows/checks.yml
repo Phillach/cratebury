@@ -1,0 +1,60 @@
+name: Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# The checks only read the code, also for proposals from other people.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    name: App
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The same steps as in the README.
+      - name: Install Blood and lld
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh |
+            BLOOD_VERSION=0.0.30 sh
+          brew install lld
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build the app
+        run: scripts/build-app.sh
+      - name: Test
+        run: |
+          failed=0
+          for package in model pixel scene desktop fleet village; do
+            blood test "src/$package" || failed=1
+          done
+          exit $failed
+
+  website:
+    name: Website
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: website/.node-version
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build

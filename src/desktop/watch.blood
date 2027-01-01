@@ -1,0 +1,133 @@
+/// What the app says about the fleet: the notifications, the menu bar title and the menu.
+namespace desktop
+
+/// A click on it opens the village on `agent`.
+@derive(Eq, Show)
+pub struct Notice { pub title: str, pub subtitle: str = "", pub body: str, pub agent: str }
+
+pub struct Watch {
+    pub latest: Option<model.State> = .None,
+    priv known: Map<str, model.Status> = Map.new(),
+}
+
+pub fn label(m: model.Member) -> str {
+    if m.kind == model.Role.Mayor { "👑 ${m.title()}" } else { m.title() }
+}
+
+/// The report without its `BLOCKED:` mark.
+priv fn question(handback: str) -> str {
+    let text = std.text.trim_start_view(handback)
+    if !text.starts_with("BLOCKED") { return handback.clone() }
+    let rest: view str = text[7..]
+    let bare: view str = if rest.starts_with(":") { rest[1..] } else { rest }
+    std.text.trim_start(bare)
+}
+
+priv fn notice_of(m: model.Member) -> Notice {
+    let mayor = m.kind == model.Role.Mayor
+    let asked = if m.ask is .Some(ask) && !ask.questions.is_empty() {
+        ask.questions[0].title.clone()
+    } else if mayor {
+        m.activity.clone()
+    } else {
+        question(m.handback ?? "")
+    }
+    Notice {
+        title: if mayor { "${m.title()} waits for you" } else { "${label(m)} has a question" }
+        subtitle: m.project_name.clone()
+        body: if asked.is_empty() { "Open the village to see it." } else { asked }
+        agent: m.id.clone()
+    }
+}
+
+/// One notice for all who already wait when the app starts. Its click opens the first agent.
+priv fn summary_of(agents: Vec<model.Member>, waiting: Vec<u64>) -> Notice {
+    let lines = waiting.map { i => "${label(agents[i])} (${agents[i].project_name})" }
+    Notice {
+        title: "${waiting.len()} agents wait for you"
+        body: std.text.join(lines, "\n")
+        agent: agents[waiting[0]].id.clone()
+    }
+}
+
+/// Keeps `state` and returns the notices for agents that started to wait.
+pub fn Watch.update(mut w: Watch, move state: model.State) -> Vec<Notice> {
+    let out: Vec<Notice> = []
+    let known: Map<str, model.Status> = Map.new()
+    let first = w.latest.is_none()
+    let waiting: Vec<u64> = []
+    for i in 0..state.agents.len() {
+        let m = state.agents[i]
+        if m.status == model.Status.Asking {
+            if first {
+                waiting.push(i)
+            } else if (w.known.lookup(m.id) ?? model.Status.Running) != model.Status.Asking {
+                out.push(notice_of(m))
+            }
+        }
+        known.insert(m.id.clone(), m.status)
+    }
+    if waiting.len() == 1 { out.push(notice_of(state.agents[waiting[0]])) }
+    if waiting.len() > 1 { out.push(summary_of(state.agents, waiting)) }
+    w.known = known
+    w.latest = .Some(state)
+    out
+}
+
+priv fn count(w: Watch, status: model.Status) -> u64 {
+    let .Some(state) = w.latest else { return 0 }
+    let n: u64 = 0
+    for m in state.agents { if m.status == status { n += 1 } }
+    n
+}
+
+/// The lid of the menu bar crate is open while agents work.
+pub fn Watch.lid_open(w: Watch) -> bool { count(w, .Running) > 0 }
+
+/// The text next to the crate, such as ` 3 · 1 waiting`. The space keeps it off the crate.
+pub fn Watch.title(w: Watch) -> str {
+    let running = count(w, .Running)
+    let asking = count(w, .Asking)
+    if running > 0 && asking > 0 { return " $running · $asking waiting" }
+    if running > 0 { return " $running" }
+    if asking > 0 { return " $asking waiting" }
+    ""
+}
+
+@derive(Eq, Show)
+pub enum Item {
+    Separator,
+    Header { text: str },
+    Open,
+    Answer { text: str, id: str },
+    Project { text: str, id: str },
+    Login { on: bool },
+    Quit,
+}
+
+pub fn Watch.menu(w: Watch, at_login: bool) -> Vec<Item> {
+    let out: Vec<Item> = [.Open, .Separator]
+    if w.latest is .Some(state) {
+        if count(w, .Asking) > 0 {
+            out.push(.Header { text: "Waiting for you" })
+            for m in state.agents {
+                if m.status != model.Status.Asking { continue }
+                out.push(.Answer { text: "${label(m)}  (${m.project_name})", id: m.id.clone() })
+            }
+            out.push(.Separator)
+        }
+        if !state.projects.is_empty() {
+            out.push(.Header { text: "Projects" })
+            for p in state.projects {
+                let working: u64 = 0
+                for m in state.agents { if m.status == model.Status.Running && m.project_id == p.id { working += 1 } }
+                out.push(.Project { text: if working > 0 { "${p.name}: $working working" } else { p.name.clone() }, id: p.id.clone() })
+            }
+            out.push(.Separator)
+        }
+    }
+    out.push(.Login { on: at_login })
+    out.push(.Separator)
+    out.push(.Quit)
+    out
+}

@@ -1,0 +1,638 @@
+/// Fills in the question form of an agent in its terminal, the way the user does it with the keyboard.
+///
+/// It looks at the screen before and after each key. When the screen is not what it expects, it stops.
+namespace fleet
+
+/// The terminal of an agent.
+service Terminal {
+    /// The text on the screen.
+    fn look() -> str fails { Stuck };
+    /// Presses one key, such as `down`.
+    fn press(key: str) fails { Stuck };
+    /// Types text without a line break.
+    fn write(text: str) fails { Stuck };
+}
+
+@derive(Show)
+pub struct Stuck { pub message: str }
+
+priv const CHANGED: str = "The question in the terminal looks different than expected, so nothing more was sent. Answer it in Rex."
+priv const LOOK_NS: u64 = 60_000_000
+priv const LOOKS: u64 = 40
+
+// The screen
+
+/// A line of the question that has the focus.
+@derive(Eq, Show)
+priv struct FormRow { text: str, mark: Option<bool> }
+
+/// The question that has the focus. Its texts have no spaces, because the terminal breaks lines anywhere.
+@derive(Eq, Show)
+priv struct FormView {
+    /// The lines right above the options: the title, and maybe an explanation. For a text field, its name.
+    title: str = "",
+    /// Everything above the options, back to the start of the form. An explanation can have empty lines.
+    above: str = "",
+    rows: Vec<FormRow> = [],
+    /// The row with the cursor. A text field has none.
+    cursor: Option<u64> = .None,
+    /// Everything in the part of the screen with the focus.
+    all: str = "",
+    /// The title, and each option with its description, as the user reads them. Only for Claude Code.
+    heading: str = "",
+    texts: Vec<(str, str)> = [],
+}
+
+/// The text without spaces and frames.
+priv fn squash(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if !is_space(c) && c != 0x2502 { out.push_char(c) }
+    }
+    out
+}
+
+/// Whether the line is a horizontal rule across the terminal.
+priv fn is_rule(line: str) -> bool {
+    let (dashes, others): (u64, u64) = (0, 0)
+    for c in line.chars() {
+        if c == 0x2500 { dashes += 1 } else if !is_space(c) { others += 1 }
+    }
+    dashes >= 20 && others * 3 < dashes
+}
+
+priv fn strip_start(line: str, sign: str) -> Option<str> {
+    let text = line.trim()
+    if text.starts_with(sign) { .Some(text[sign.len()..].clone()) } else { .None }
+}
+
+/// Reads the form that is open on the screen, or nothing when there is none.
+priv fn form_on(screen: str, harness: model.Harness) -> Option<FormView> {
+    match harness {
+        .Omp => omp_form(screen)
+        .Claude => claude_form(screen)
+        .Pi => .None
+    }
+}
+
+/// omp draws all questions in one frame. The one with the focus lists its options below each other.
+priv fn omp_form(screen: str) -> Option<FormView> {
+    let lines: Vec<str> = []
+    let open = false
+    for line in std.text.lines(screen) {
+        let text = line.trim()
+        if text.starts_with("╭") && text.contains("─ Ask ") {
+            lines.clear()
+            open = true
+        } else if text.starts_with("╰") {
+            if open && !lines.is_empty() {
+                // A later frame on the screen belongs to something else.
+                if omp_focus(lines) is .Some(view) { return .Some(move view) }
+            }
+            open = false
+        } else if open {
+            lines.push(inside_frame(text))
+        }
+    }
+    .None
+}
+
+/// A line without the frame around it, and without the scroll bar that a tall form has at its right side.
+priv fn inside_frame(line: str) -> str {
+    let out = strip_start(line, "│") ?? line.clone()
+    for _ in 0..2u64 {
+        let text = out.trim()
+        if text.ends_with("│") || text.ends_with("█") { out = text[0..text.len() - 3].clone() }
+    }
+    out
+}
+
+priv fn omp_focus(lines: Vec<str>) -> Option<FormView> {
+    let at = lines.find_index { l => l.trim().starts_with("❯") }?
+    let (from, to) = (at, at + 1)
+    while from > 0 && !lines[from - 1].trim().is_empty() { from -= 1 }
+    while to < lines.len() && !lines[to].trim().is_empty() { to += 1 }
+    let view = FormView {}
+    for i in from..to {
+        let pointed = strip_start(lines[i], "❯")
+        let text = pointed ?? lines[i].clone()
+        view.all.push(squash(text))
+        let marked = mark_of(text)
+        if marked is .Some((mark, rest)) {
+            if pointed.is_some() { view.cursor = .Some(view.rows.len()) }
+            view.rows.push(FormRow { text: squash(rest), mark: .Some(mark) })
+        } else if view.rows.is_empty() {
+            // The title of a text field has the cursor itself, and its text follows.
+            if i <= at { view.title.push(squash(text)) }
+        } else {
+            let last = view.rows.len() - 1
+            view.rows[last].text.push(squash(text))
+        }
+    }
+    for i in 0..from { view.above.push(squash(lines[i])) }
+    view.above.push(view.title)
+    if view.title.is_empty() && view.rows.len() == 1 { view.title = view.rows[0].text.clone() }
+    .Some(view)
+}
+
+/// The box or circle at the start of an option, and the text behind it.
+priv fn mark_of(text: str) -> Option<(bool, str)> {
+    for (sign, on) in [("◉", true), ("☑", true), ("○", false), ("☐", false)] {
+        if strip_start(text, sign) is .Some(rest) { return .Some((on, rest)) }
+    }
+    .None
+}
+
+/// Claude Code shows one question at a time below a rule, with numbers before the options.
+priv fn claude_form(screen: str) -> Option<FormView> {
+    let lines: Vec<str> = []
+    for line in std.text.lines(screen) {
+        if is_rule(line) { lines.clear() } else { lines.push(line.clone()) }
+    }
+    let at: u64 = 0
+    while at < lines.len() && lines[at].trim().is_empty() { at += 1 }
+    if at == lines.len() || !word_at(lines[at].trim(), 0, ["Ask"]) { return .None }
+    at += 1
+    let view = FormView {}
+    while at < lines.len() {
+        let line = lines[at].clone()
+        at += 1
+        if line.trim().starts_with("↑/↓") { return .Some(view) }
+        let pointed = strip_start(line, "❯")
+        let text = (pointed ?? line).trim()
+        if text.is_empty() { continue }
+        view.all.push(squash(text))
+        let numbered = numbered_row(text, view.rows.len() + 1)
+        if numbered is .Some(row) {
+            if pointed.is_some() { view.cursor = .Some(view.rows.len()) }
+            view.rows.push(row.clone())
+            view.texts.push((option_text(text), ""))
+        } else if !view.rows.is_empty() && text is "Submit" | "Next" {
+            if pointed.is_some() { view.cursor = .Some(view.rows.len()) }
+            view.rows.push(FormRow { text: text.clone(), mark: .None })
+            view.texts.push((text, ""))
+        } else if view.rows.is_empty() {
+            view.title.push(squash(text))
+            view.heading = "${view.heading} $text".trim()
+        } else {
+            let last = view.rows.len() - 1
+            view.rows[last].text.push(squash(text))
+            view.texts[last].1 = "${view.texts[last].1} $text".trim()
+        }
+    }
+    // Without its last line, the form is not complete on the screen.
+    .None
+}
+
+/// An option like `2. [✔] Olives`, when it has the number that comes next.
+priv fn numbered_row(text: str, number: u64) -> Option<FormRow> {
+    let rest = strip_start(text, "$number. ")?
+    if strip_start(rest, "[ ]") is .Some(label) { return .Some(FormRow { text: squash(label), mark: .Some(false) }) }
+    if strip_start(rest, "[✔]") is .Some(label) { return .Some(FormRow { text: squash(label), mark: .Some(true) }) }
+    .Some(FormRow { text: squash(rest), mark: .None })
+}
+
+/// The text of an option without its number, its box and its check mark.
+priv fn option_text(text: str) -> str {
+    let out = text[(text.find(". ") ?? 0) + 2..].clone()
+    for box in ["[ ]", "[✔]"] { if strip_start(out, box) is .Some(rest) { out = rest } }
+    (if out.ends_with("✔") { out[0..out.len() - 3].clone() } else { out }).trim()
+}
+
+/// The question on the screen of Claude Code, which it does not always save before the answer.
+pub fn screen_ask(screen: str) -> Option<model.Ask> {
+    let view = form_on(screen, .Claude)?
+    if view.rows.is_empty() || view.title.is_empty() { return .None }
+    let many = view.rows[0].mark.is_some()
+    let ends = view.rows[0].text == "Submitanswers"
+    // The last rows are for an own text, and for going on.
+    let extra: u64 = if ends { 0 } else if many { 2 } else { 1 }
+    if view.rows.len() <= extra { return .None }
+    let choices: Vec<model.Choice> = []
+    let id = "screen:${view.title}"
+    for i in 0..view.rows.len() - extra {
+        let (label, description) = view.texts[i].clone()
+        let chosen = !many && (ends && i == 0 || std.text.ascii_lower_str(label).ends_with("(recommended)"))
+        id.push("/${squash(label)}")
+        choices.push(model.Choice { label, description, chosen })
+    }
+    let question = model.Question { title: view.heading.clone(), kind: if many { .Many } else { .One }, choices, other: !ends }
+    .Some(model.Ask { id, questions: [question], step: true })
+}
+
+// The keys
+
+/// A form that is being filled in.
+priv struct Filler { ask: model.Ask, harness: model.Harness }
+
+/// Looks until the form is as `ready` wants it.
+priv fn Filler.wait(f: Filler, ready: FormView -> bool) -> FormView needs { Terminal, std.sys.Clock } fails { Stuck } {
+    for _ in 0..LOOKS {
+        if form_on(Terminal.look()?, f.harness) is .Some(seen) {
+            let view = f.complete(move seen)
+            if ready(view) { return view }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: LOOK_NS.to_i64() })
+    }
+    fail Stuck { message: CHANGED }
+}
+
+/// Adds the options that a small pane leaves out of sight, without a mark. omp scrolls to the one with the cursor.
+fn Filler.complete(f: Filler, move view: FormView) -> FormView {
+    if f.harness != model.Harness.Omp || view.rows.is_empty() { return view }
+    let found: Vec<(u64, u64)> = []
+    let named: Vec<(u64, u64)> = []
+    for i in 0..f.ask.questions.len() {
+        let q = f.ask.questions[i]
+        if first_row(view, q) is .Some(first) {
+            found.push((i, first))
+            let title = squash(q.title)
+            if !title.is_empty() && view.above.contains(title) { named.push((i, first)) }
+        }
+    }
+    if found.len() != 1 { found = move named }
+    if found.len() != 1 { return view }
+    let (index, first) = found[0]
+    let q = f.ask.questions[index]
+    let count = q.choices.len() + (if q.other { 1 } else { 0 })
+    if view.rows.len() == count { return view }
+    let rows: Vec<FormRow> = []
+    for n in 0..count {
+        let label = if n < q.choices.len() { squash(q.choices[n].label) } else { "Other:" }
+        if n < first || n >= first + view.rows.len() {
+            rows.push(FormRow { text: label, mark: .None })
+        } else {
+            let row = view.rows[n - first].clone()
+            if !row.text.starts_with(label) { row.text = label }
+            rows.push(row)
+        }
+    }
+    view.rows = rows
+    if view.cursor is .Some(at) { view.cursor = .Some(at + first) }
+    view
+}
+
+/// Which option of the question is the first row, when all rows are options of it and only one place fits.
+priv fn first_row(view: FormView, q: model.Question) -> Option<u64> {
+    let count = q.choices.len() + (if q.other { 1 } else { 0 })
+    if view.rows.len() > count { return .None }
+    let found: Option<u64> = .None
+    for first in 0..count - view.rows.len() + 1 {
+        let fits = true
+        for i in 0..view.rows.len() {
+            let n = first + i
+            let label = if n < q.choices.len() { squash(q.choices[n].label) } else { "Other:" }
+            let text = view.rows[i].text
+            // The bottom of the pane can cut the last row.
+            let cut_off = i + 1 == view.rows.len() && !text.is_empty() && label.starts_with(text)
+            if !text.starts_with(label) && !cut_off { fits = false }
+        }
+        if fits {
+            if found.is_some() { return .None }
+            found = .Some(first)
+        }
+    }
+    found
+}
+
+/// The index of the question with the focus. The place to submit comes after the last one.
+fn Filler.place(f: Filler, view: FormView) -> Option<u64> {
+    if !f.ask.step && f.is_end(view) { return .Some(f.ask.questions.len()) }
+    let best: Option<u64> = .None
+    let nearest: (u64, u64) = (0, 0)
+    // In a small pane, the title of a long question can be out of sight.
+    let same: Vec<u64> = []
+    for i in 0..f.ask.questions.len() {
+        let q = f.ask.questions[i]
+        let title = squash(q.title)
+        if title == view.title || (q.kind == model.Kind.Text && view.rows.is_empty() && view.title.ends_with(title)) { return .Some(i) }
+        // The title that is nearest above the options is the one of this question, because the form
+        // names the other questions too.
+        if view.rows.is_empty() || title.is_empty() || !has_options(view, q) { continue }
+        same.push(i)
+        let at = last_place(view.above, title) ?? continue
+        if best.is_none() || at > nearest.0 || (at == nearest.0 && title.len() > nearest.1) {
+            best = .Some(i)
+            nearest = (at, title.len())
+        }
+    }
+    if best.is_none() && same.len() == 1 && !f.ask.questions[same[0]].choices.is_empty() { return .Some(same[0]) }
+    best
+}
+
+/// Where `part` starts for the last time in `text`.
+priv fn last_place(text: str, part: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let from: u64 = 0
+    while from < text.len() {
+        let at = text[from..].find(part) ?? break
+        found = .Some(from + at)
+        from += at + part.len()
+    }
+    found
+}
+
+priv fn Filler.is_end(f: Filler, view: FormView) -> bool {
+    if f.harness == model.Harness.Omp { return view.rows.is_empty() && view.title == "Submit" }
+    !view.rows.is_empty() && view.rows[0].text == "Submitanswers"
+}
+
+/// Moves the focus to question `q`, or to the end.
+priv fn Filler.go_to(f: Filler, q: u64) -> FormView needs { Terminal, std.sys.Clock } fails { Stuck } {
+    let (next, back) = if f.harness == model.Harness.Omp { ("tab", "shift+tab") } else { ("right", "left") }
+    for _ in 0..f.ask.questions.len() + 2 {
+        let view = f.wait { v => f.place(v).is_some() }?
+        let here = f.place(view) ?? 0
+        if here == q { return view }
+        Terminal.press(if here < q { next } else { back })?
+        let _ = f.wait { v => f.place(v) != .Some(here) }?
+    }
+    fail Stuck { message: CHANGED }
+}
+
+/// Whether the rows are the options of the question, in the same order.
+priv fn has_options(view: FormView, q: model.Question) -> bool {
+    if view.rows.len() < q.choices.len() + (if q.other { 1 } else { 0 }) { return false }
+    for i in 0..q.choices.len() {
+        if !view.rows[i].text.starts_with(squash(q.choices[i].label)) { return false }
+    }
+    true
+}
+
+priv fn Filler.point_at(f: Filler, row: u64) needs { Terminal, std.sys.Clock } fails { Stuck } {
+    for _ in 0..60u64 {
+        let view = f.wait { v => v.cursor.is_some() }?
+        let here = view.cursor ?? 0
+        if here == row { return }
+        Terminal.press(if here < row { "down" } else { "up" })?
+        let _ = f.wait { v => v.cursor.is_some() && v.cursor != .Some(here) }?
+    }
+    fail Stuck { message: CHANGED }
+}
+
+/// Writes into the row for another option, and checks that the text arrived.
+priv fn Filler.write_other(f: Filler, row: u64, text: str) needs { Terminal, std.sys.Clock } fails { Stuck } {
+    f.point_at(row)?
+    if f.harness == model.Harness.Omp {
+        Terminal.press("space")?
+        // omp can mark the row only once it has text.
+        let _ = f.wait { v => v.cursor == .Some(row) && (v.rows[row].mark == .Some(true) || v.rows[row].text == "Other:") }?
+    }
+    Terminal.write(text)?
+    let wanted = squash(text)
+    let _ = f.wait { v => v.cursor == .Some(row) && (v.rows[row].text == wanted || v.rows[row].text == "Other:$wanted") }?
+}
+
+priv fn Filler.answer(f: Filler, index: u64, a: model.Answer) needs { Terminal, std.sys.Clock } fails { Stuck } {
+    let q = f.ask.questions[index]
+    if a.picks.is_empty() && a.text.is_empty() { return }
+    let view = f.go_to(index)?
+    if q.kind == model.Kind.Text {
+        Terminal.write(a.text)?
+        let wanted = squash(a.text)
+        let _ = f.wait { v => v.rows.is_empty() && v.all.ends_with("${squash(q.title)}$wanted") }?
+        Terminal.press("enter")?
+        f.leave(index)?
+        return
+    }
+    if !has_options(view, q) { fail Stuck { message: CHANGED } }
+    let other = q.choices.len()
+    if q.kind == model.Kind.One {
+        if a.text.is_empty() {
+            f.point_at(a.picks[0])?
+        } else {
+            f.write_other(other, a.text)?
+        }
+        Terminal.press("enter")?
+        // The form of Claude Code closes after its only question.
+        if f.harness == model.Harness.Omp || (f.ask.questions.len() > 1 && !f.ask.step) { f.leave(index)? }
+        return
+    }
+    for i in 0..q.choices.len() {
+        let wanted = a.picks.contains(i)
+        if view.rows[i].mark == .Some(wanted) { continue }
+        f.point_at(i)?
+        // An option that was out of sight shows its mark only now.
+        let now = f.wait { v => v.cursor == .Some(i) && v.rows[i].mark.is_some() }?
+        if now.rows[i].mark == .Some(wanted) { continue }
+        Terminal.press("space")?
+        let _ = f.wait { v => v.rows.len() > i && v.rows[i].mark == .Some(wanted) }?
+    }
+    if !a.text.is_empty() {
+        f.write_other(other, a.text)?
+        if f.harness == model.Harness.Omp {
+            Terminal.press("enter")?
+            f.leave(index)?
+        }
+    }
+    if f.harness == model.Harness.Claude {
+        // The last row leads to the next question, or sends the only one.
+        let rows = f.wait { v => f.place(v) == .Some(index) }?.rows.len()
+        f.point_at(rows - 1)?
+        Terminal.press("enter")?
+        if f.ask.questions.len() > 1 { let _ = f.wait { v => f.place(v) != .Some(index) }? }
+    }
+}
+
+/// Waits until the focus is somewhere else. omp sends a form with one question at once, so then it can be gone too.
+priv fn Filler.leave(f: Filler, index: u64) needs { Terminal, std.sys.Clock } fails { Stuck } {
+    for _ in 0..LOOKS {
+        if form_on(Terminal.look()?, f.harness) is .Some(seen) {
+            if f.place(f.complete(move seen)) != .Some(index) { return }
+        } else if f.ask.questions.len() == 1 {
+            return
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: LOOK_NS.to_i64() })
+    }
+    fail Stuck { message: CHANGED }
+}
+
+/// Waits until the question is gone from the screen, or another one is there.
+priv fn Filler.wait_for_next(f: Filler) needs { Terminal, std.sys.Clock } fails { Stuck } {
+    for _ in 0..LOOKS {
+        let view = form_on(Terminal.look()?, f.harness) ?? return
+        if f.place(view).is_none() { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: LOOK_NS.to_i64() })
+    }
+    fail Stuck { message: "The answer is filled in, but the terminal did not take it. Send it in Rex." }
+}
+
+/// Fills in the whole form and sends it.
+priv fn fill_form(ask: model.Ask, harness: model.Harness, answers: Vec<model.Answer>) needs { Terminal, std.sys.Clock } fails { Stuck } {
+    if (ask.questions.all { q => q.kind == model.Kind.Card }) { return fill_cards(ask, answers)? }
+    let f = Filler { ask: ask.clone(), harness }
+    for i in 0..ask.questions.len() {
+        for j in 0..i {
+            if squash(ask.questions[i].title) == squash(ask.questions[j].title) { fail Stuck { message: "Two questions have the same title, so the village cannot tell them apart. Answer them in Rex." } }
+        }
+    }
+    if form_on(Terminal.look()?, harness).is_none() { fail Stuck { message: "This question is not open in the terminal anymore, so nothing was sent." } }
+    for i in 0..ask.questions.len() { f.answer(i, answers[i])? }
+    if ask.step {
+        f.wait_for_next()?
+        return
+    }
+    if harness == model.Harness.Omp && ask.questions.len() == 1 && form_on(Terminal.look()?, harness).is_none() { return }
+    if harness == model.Harness.Omp || ask.questions.len() > 1 {
+        let _ = f.go_to(ask.questions.len())?
+        Terminal.press("enter")?
+    }
+    for _ in 0..LOOKS {
+        if form_on(Terminal.look()?, harness).is_none() { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: LOOK_NS.to_i64() })
+    }
+    fail Stuck { message: "The answer is filled in, but the terminal did not take it. Send it in Rex." }
+}
+
+// Cards
+
+/// The card on top of the deck of omp.
+@derive(Eq, Show)
+priv struct CardView {
+    /// The number of the card, from 1, and how many there are.
+    at: u64,
+    of: u64,
+    /// The text of the whole frame, with the dots that omp draws on the card.
+    text: str,
+    /// The first line, which tells what happened to the card before.
+    before: str,
+    /// Whether the user writes a note.
+    noting: bool,
+    /// Whether all cards are done, and only sending is left.
+    ends: bool,
+}
+
+priv fn cards_on(screen: str) -> Option<CardView> {
+    let found: Option<CardView> = .None
+    let open: Option<CardView> = .None
+    for line in std.text.lines(screen) {
+        let text = line.trim()
+        if text.starts_with("╭") {
+            open = deck_head(text)
+        } else if text.starts_with("╰") {
+            if open.is_some() { found = open.take() }
+        } else if open.take() is .Some(view) {
+            let inner = inside_frame(text).trim()
+            if view.text.is_empty() { view.before = inner.clone() }
+            view.text = "${view.text} $inner"
+            if inner.contains("save · blank removes") { view.noting = true }
+            if inner.ends_with("send · ↓ back") { view.ends = true }
+            open = .Some(move view)
+        }
+    }
+    found
+}
+
+/// Reads a frame title like `Ask · 2 of 3`.
+priv fn deck_head(line: str) -> Option<CardView> {
+    let words = [w.clone() for w in line.split(" ") if !w.is_empty()]
+    let i = words.find_index { w => w == "Ask" }?
+    if words.len() < i + 5 || words[i + 3] != "of" { return .None }
+    if words.len() > i + 5 && words[i + 5] == "answered" { return .None }
+    let at = std.num.parse_u64(words[i + 2]) ?? return .None
+    let of = std.num.parse_u64(words[i + 4]) ?? return .None
+    .Some(CardView { at, of, text: "", before: "", noting: false, ends: false })
+}
+
+/// Whether the first words of `title` are in `text`, in this order. Dots can be between them.
+priv fn has_words(text: str, title: str) -> bool {
+    let from: u64 = 0
+    let count: u64 = 0
+    for word in title.split(" ") {
+        if word.is_empty() { continue }
+        if count == 8 { break }
+        count += 1
+        let at = text[from..].find(word) ?? return false
+        from += at + word.len()
+    }
+    count > 0
+}
+
+priv fn wait_card(ready: CardView -> bool) -> CardView needs { Terminal, std.sys.Clock } fails { Stuck } {
+    for _ in 0..LOOKS {
+        if cards_on(Terminal.look()?) is .Some(view) {
+            if ready(view) { return view }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: LOOK_NS.to_i64() })
+    }
+    fail Stuck { message: CHANGED }
+}
+
+/// Goes through the deck from its first card, and sends it when the totals at the end are right.
+priv fn fill_cards(ask: model.Ask, answers: Vec<model.Answer>) needs { Terminal, std.sys.Clock } fails { Stuck } {
+    let n = ask.questions.len()
+    if cards_on(Terminal.look()?).is_none() { fail Stuck { message: "This question is not open in the terminal anymore, so nothing was sent." } }
+    let view = wait_card { v => v.of == n && !v.noting }?
+    while view.at > 1 || view.ends {
+        let (at, ends) = (view.at, view.ends)
+        Terminal.press("down")?
+        view = wait_card { v => v.at != at || v.ends != ends }?
+    }
+    let totals: [u64; 3] = [0; 3]
+    for i in 0..n {
+        let q = ask.questions[i]
+        let a = answers[i]
+        let _ = wait_card { v => v.at == i + 1 && !v.ends && !v.noting && has_words(v.text, q.title) }?
+        if !a.text.is_empty() {
+            let wanted = "✎${squash(a.text)}"
+            Terminal.press("up")?
+            let _ = wait_card { v => v.noting }?
+            Terminal.write(a.text)?
+            let _ = wait_card { v => squash(v.text).contains(wanted) }?
+            Terminal.press("enter")?
+            let _ = wait_card { v => !v.noting }?
+        }
+        let way: u64 = if a.picks.is_empty() { 2 } else { a.picks[0] }
+        totals[way] += 1
+        let told = if way == 2 { "»Skipped" } else if way == 0 { "♥${squash(q.choices[0].label)}" } else { "✕${squash(q.choices[1].label)}" }
+        Terminal.press(["right", "left", "s"][way])?
+        let _ = wait_card { v => (if i + 1 == n { v.ends } else { v.at == i + 2 }) && squash(v.before).starts_with(told) }?
+    }
+    let (yes, no) = (ask.questions[0].choices[0].label.clone(), ask.questions[0].choices[1].label.clone())
+    let _ = wait_card { v =>
+        let text = squash(v.text)
+        let right = true
+        for (count, name) in [(totals[0], yes.clone()), (totals[1], no.clone()), (totals[2], "skipped")] {
+            // For a single card, omp shows only the choice, which is checked already.
+            if n > 1 && count > 0 && !text.contains("$count${squash(name)}") { right = false }
+        }
+        v.ends && right
+    }?
+    Terminal.press("enter")?
+    for _ in 0..LOOKS {
+        if cards_on(Terminal.look()?).is_none() { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: LOOK_NS.to_i64() })
+    }
+    fail Stuck { message: "The cards are done, but the terminal did not take them. Send them in Rex." }
+}
+
+// The input box
+
+/// The text in the input box: between the last two rules on the screen.
+priv fn input_on(screen: str) -> Option<str> {
+    let lines = [l.clone() for l in std.text.lines(screen)]
+    let rules = [i for i in 0..lines.len() if is_rule(lines[i])]
+    if rules.len() < 2 { return .None }
+    let (from, to) = (rules[rules.len() - 2] + 1, rules[rules.len() - 1])
+    if from == to { return .None }
+    let text = ""
+    for i in from..to { text.push(squash(lines[i])) }
+    .Some(strip_start(text, "❯") ?? text)
+}
+
+/// Fails when the user has a text in the input box. A space makes the gray suggestions of the
+/// agents disappear, but not a real text.
+priv fn check_input() needs { Terminal, std.sys.Clock } fails { Stuck } {
+    if input_on(Terminal.look()?).is_none() { fail Stuck { message: "The input box of this agent is not on the screen. Reply in Rex." } }
+    Terminal.write(" ")?
+    let free = false
+    for _ in 0..8u64 {
+        std.sys.Clock.sleep(std.time.Duration { ns: LOOK_NS.to_i64() })
+        if input_on(Terminal.look()?) == .Some("") {
+            free = true
+            break
+        }
+    }
+    Terminal.press("backspace")?
+    if !free { fail Stuck { message: "You have a text in the input box of this agent. Send or delete it in Rex first." } }
+}

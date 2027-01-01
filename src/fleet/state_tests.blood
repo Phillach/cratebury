@@ -1,0 +1,414 @@
+namespace fleet
+
+// Two processes that exist: this test, and launchd.
+priv const OTHER_PID: u64 = 1
+
+pub struct Rig { dir: str, pid: str, now: i64 }
+
+/// Runs `body` with a fake Rex, empty session folders, and the test clock at the real time.
+priv fn with_fleet(body: (Rig, mut Fleet, Rex) -> ()) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock.TestControl }
+{
+    with_rex { dir, rex =>
+        // The time of a new file is the real time.
+        let real: i64 = if stat_of("$dir/rex") is .Some(stat) { stat.modified.ns } else { 0 }
+        std.sys.Clock.Test.advance(std.time.nanos(real.to_u64()))
+        let live = Fleet.new(Folders { home: "/home/me", claude: "$dir/claude", pi: "$dir/pi" }, "$dir/lsof")
+        body(Rig { dir: dir.clone(), pid: "${std.sys.Process.pid()}", now: real / 1_000_000 }, mut live, rex)
+    }
+}
+
+/// Reads the state after Rex answers with `panes`.
+pub fn Rig.read(r: Rig, mut live: Fleet, rex: Rex, panes: str) -> model.State
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Clock.TestControl }
+{
+    write_file("${r.dir}/snapshot.out", "[$panes]")
+    step(2000)
+    live.read(rex)
+}
+
+priv fn Rig.pi_session(r: Rig, pid: str, fields: str) needs { std.sys.Fs } {
+    write_file("${r.dir}/pi/fleet/sessions/main.json", "{\"pid\":$pid,$fields}")
+}
+
+priv fn Rig.claude_session(r: Rig, pid: str, fields: str) needs { std.sys.Fs } {
+    write_file("${r.dir}/claude/sessions/$pid.json", "{\"pid\":$pid,\"kind\":\"interactive\",$fields}")
+}
+
+/// A pane with the title `pi` and the label `Pi project`, where `fields` can replace any field.
+priv fn pane(process: str, fields: str) -> str {
+    "{\"session_id\":\"session:1001\",\"session_label\":\"Pi project\",\"block_id\":\"block:1001\",\"window_id\":\"w\",\"title\":\"pi\",\"process\":$process,$fields,\"child\":null}"
+}
+
+priv fn record(state: str, more: str) -> str {
+    "{\"app\":\"pi\",\"state\":\"$state\",\"owner\":{\"pid\":301,\"name\":\"pi\"}$more}"
+}
+
+priv fn git(args: Vec<str>) needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let _ = std.sys.Process.run(cmd) catch { _ => return assert false }
+}
+
+priv fn with_id(s: model.State, id: str) -> model.Member {
+    for member in s.agents {
+        if member.id == id { return member.clone() }
+    }
+    assert false
+    s.agents[0].clone()
+}
+
+test "Rex alone is enough to find Pi and Claude sessions" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { _rig, mut live, rex =>
+            let s = live.read(rex)
+            assert s.agents.len() == 3
+            let pi = with_id(s, "mayor:block:1001")
+            assert pi.harness == model.Harness.Pi && pi.status == model.Status.Running && pi.name == "Pi project"
+            assert pi.project_name == "project" && pi.project_id == "name:project" && pi.worktree == Option.Some("/fixture/project")
+            assert pi.recent.is_empty() && pi.model.is_none() && pi.thinking
+            assert with_id(s, "mayor:block:1002").harness == model.Harness.Claude
+            assert with_id(s, "mayor:block:1003").status == model.Status.Pending
+            assert s.projects.len() == 3
+        }
+    }
+}
+
+test "session records add IDs, and link the agents to their mayors" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { rig, mut live, rex =>
+            let pid = rig.pid.clone()
+            rig.pi_session(pid, "\"sessionId\":\"pi-main\",\"name\":\"Pi metadata\",\"cwd\":\"/fixture/pi\",\"status\":\"busy\"")
+            rig.claude_session("$OTHER_PID", "\"sessionId\":\"claude-main\",\"cwd\":\"/fixture/claude\",\"status\":\"done\"")
+            write_file("${rig.dir}/pi/fleet/subagents/pi-main/a.meta.json", "{\"sessionId\":\"pi-agent\",\"rootSession\":\"pi-main\",\"sessionDir\":\"${rig.dir}\",\"startedAt\":${rig.now}}")
+            let agent = "${rig.dir}/claude/projects/p/claude-main/subagents/agent-child"
+            write_file("$agent.meta.json", r#"{"agentType":"test"}"#)
+            write_file("$agent.jsonl", r#"{"timestamp":"2026-01-01T00:00:00Z","cwd":"/fixture/claude"}"#)
+            let pi_pane = pane("{\"pid\":$pid,\"name\":\"node\",\"argv0\":\"pi\"}", r#""status":{}"#)
+            let claude_pane = pane("{\"pid\":$OTHER_PID,\"name\":\"claude\"}", r#""block_id":"block:2","status":[{"app":"claude-code","state":"working","owner":{"pid":1,"name":"claude"}}]"#)
+            let s = rig.read(mut live, rex, "$pi_pane,$claude_pane")
+            for id in ["mayor:pi-main", "mayor:claude-main"] {
+                let mayor = with_id(s, id)
+                assert mayor.status == model.Status.Running && mayor.current.is_none() && mayor.thinking
+            }
+            assert with_id(s, "pi-agent").parent_id == Option.Some("mayor:pi-main")
+            let child = with_id(s, "child")
+            assert child.parent_id == Option.Some("mayor:claude-main") && child.parent_name == Option.Some("Pi project")
+            assert child.status == model.Status.Running && child.agent_type == "test"
+        }
+    }
+}
+
+test "before Rex answers, the session records decide the status" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { rig, mut live, rex =>
+            write_file("${rig.dir}/help.fail", "unavailable")
+            let transcript = "${rig.dir}/pi.jsonl"
+            write_file(transcript, r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"r","name":"read","arguments":{"path":"file.txt"}}]}}"#)
+            for (pi, claude, pi_status, claude_status) in [
+                ("busy", "working", model.Status.Running, model.Status.Running)
+                ("blocked", "blocked", .Asking, .Asking)
+                ("idle", "done", .Succeeded, .Succeeded)
+                ("", "error", .Succeeded, .Failed)
+                ("busy", "idle", .Running, .Pending)
+            ] {
+                rig.pi_session(rig.pid, "\"sessionId\":\"p\",\"status\":\"$pi\",\"sessionFile\":\"$transcript\"")
+                rig.claude_session("$OTHER_PID", "\"sessionId\":\"c\",\"status\":\"$claude\"")
+                let s = rig.read(mut live, rex, "")
+                assert with_id(s, "mayor:p").status == pi_status && with_id(s, "mayor:p").recent.len() == 1
+                assert with_id(s, "mayor:c").status == claude_status && with_id(s, "mayor:c").rex.is_none()
+            }
+            rig.pi_session(rig.pid, "\"sessionId\":\"p\",\"status\":\"idle\",\"sessionFile\":\"${rig.dir}/missing.jsonl\"")
+            let s = rig.read(mut live, rex, "")
+            assert with_id(s, "mayor:p").status == model.Status.Pending && with_id(s, "mayor:p").recent.is_empty()
+        }
+    }
+}
+
+test "the record of a Pi that is gone is removed" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { rig, mut live, rex =>
+            rig.pi_session("99999999", "\"sessionId\":\"gone\"")
+            assert rig.read(mut live, rex, "").agents.is_empty()
+            assert read_file("${rig.dir}/pi/fleet/sessions/main.json") == ""
+        }
+    }
+}
+
+test "a process is a harness by its exact program name and a positive PID" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { rig, mut live, rex =>
+            for (process, harness) in [
+                (r#"{"pid":101,"name":"node","argv0":"pi"}"#, Option.Some(model.Harness.Pi))
+                (r#"{"pid":102,"name":"/bin/PI","argv0":"node"}"#, .Some(.Pi))
+                (r#"{"pid":103,"name":"node","argv0":"/bin/CLAUDE"}"#, .Some(.Claude))
+                (r#"{"pid":104,"name":"claude","argv0":"node"}"#, .Some(.Claude))
+                (r#"{"pid":105,"name":"node","argv0":"node","cwd":"/pi/claude"}"#, .None)
+                (r#"{"pid":106,"name":"pi-worker","argv0":"/bin/claude-tool"}"#, .None)
+                (r#"{"pid":0,"name":"pi"}"#, .None)
+                (r#"{"pid":-1,"name":"pi"}"#, .None)
+                (r#"{"pid":1.5,"name":"pi"}"#, .None)
+                (r#"{"pid":"107","name":"pi"}"#, .None)
+                ("null", .None)
+            ] {
+                let s = rig.read(mut live, rex, pane(process, r#""title":"pi claude","ancestors":{},"status":{}"#))
+                assert s.agents.len() == (if harness.is_some() { 1 } else { 0 })
+                if harness is .Some(h) { assert s.agents[0].harness == h && s.agents[0].status == model.Status.Pending }
+            }
+        }
+    }
+}
+
+test "omp sessions are mayors with their live status and a clean title" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { rig, mut live, rex =>
+            let omp = r#"{"pid":101,"name":"omp","argv0":"omp","cwd":"/fixture/omp-project"}"#
+            let working = r#""status":[{"app":"omp","state":"working","msg":"Reading files","owner":{"pid":101,"name":"omp"}}]"#
+            let title = "\"title\":\"π: \u{eb91} DEBUG: Find the fault\""
+            let m = rig.read(mut live, rex, pane(omp, "$title,$working")).agents[0].clone()
+            assert m.harness == model.Harness.Omp && m.status == model.Status.Running && m.activity == "Reading files"
+            assert m.description == "DEBUG: Find the fault" && m.project_name == "omp-project"
+            let asks = r#""status":[{"app":"omp","state":"blocked","kind":"question","owner":{"pid":101,"name":"omp"}}]"#
+            m = rig.read(mut live, rex, pane(omp, asks)).agents[0].clone()
+            assert m.status == model.Status.Asking && m.activity == "Has a question for you"
+            m = rig.read(mut live, rex, pane(omp, r#""title":null,"session_label":null,"status":[]"#)).agents[0].clone()
+            assert m.name == "omp" && m.description == "" && m.status == model.Status.Pending
+            let nested = rig.read(mut live, rex, pane(r#"{"pid":102,"name":"claude"}"#, "$working,\"ancestors\":[$omp]"))
+            assert nested.agents.len() == 1 && nested.agents[0].harness == model.Harness.Omp
+        }
+    }
+}
+
+test "only a status of the live owner identifies an interpreter" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { rig, mut live, rex =>
+            let owner = r#""owner":{"pid":101,"name":"node"}"#
+            for (record, known) in [
+                ("\"app\":\"pi\",$owner", true)
+                ("\"id\":\"\",\"app\":\"pi\",$owner", true)
+                ("\"id\":null,\"app\":\"PI\",$owner", true)
+                ("\"effective_app\":\"PI\",$owner", true)
+                ("\"app\":\"other\",\"effective_app\":\"pi\",$owner", false)
+                ("\"app\":\"\",\"effective_app\":\"pi\",$owner", false)
+                ("\"app\":null,\"effective_app\":\"pi\",$owner", false)
+                ("\"id\":\"tool:1\",\"app\":\"pi\",$owner", false)
+                ("\"app\":\"pi\"", false)
+                ("\"app\":\"pi\",\"owner\":{\"pid\":102,\"name\":\"node\"}", false)
+                ("\"app\":\"pi\",\"owner\":{\"pid\":101}", false)
+                ("\"app\":\"pi\",\"owner\":{\"name\":\"node\"}", false)
+                ("\"app\":\"pi\",\"owner\":{\"pid\":101,\"name\":\"runtime\"}", false)
+            ] {
+                let s = rig.read(mut live, rex, pane(r#"{"pid":101,"name":"node","argv0":"runtime"}"#, "\"status\":[null,{\"state\":\"working\",$record}]"))
+                std.r#test.assert_eq(record, s.agents.len(), if known { 1 } else { 0 })
+            }
+            // The status of another harness does not change what the program name says.
+            let s = rig.read(mut live, rex, pane(r#"{"pid":101,"name":"node","argv0":"pi"}"#, "\"status\":[{\"app\":\"claude-code\",\"state\":\"working\",$owner}]"))
+            assert s.agents[0].harness == model.Harness.Pi && s.agents[0].status == model.Status.Pending
+        }
+    }
+}
+
+test "the outer harness owns the pane while a tool runs in it" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { rig, mut live, rex =>
+            let main = r#"{"pid":201,"name":"node","argv0":"pi","cwd":"/fixture/main-project"}"#
+            let status = r#""status":[{"app":"claude-code","state":"blocked","kind":"auth","owner":{"pid":202,"name":"claude"}},{"app":"pi","state":"working","owner":{"pid":201,"name":"node"}}]"#
+            let tool = r#"{"pid":202,"name":"claude","cwd":"/fixture/tool-project"}"#
+            for chain in [
+                "\"ancestors\":[$main,{\"pid\":203,\"name\":\"zsh\"}]"
+                "\"ancestors\":[$main,$main]"
+            ] {
+                let s = rig.read(mut live, rex, pane(tool, "$chain,$status"))
+                assert s.agents.len() == 1
+                let m = s.agents[0].clone()
+                assert m.harness == model.Harness.Pi && m.status == model.Status.Running && m.project_name == "main-project"
+            }
+            let child = pane(tool, status).replace("\"child\":null", "\"child\":$main")
+            assert rig.read(mut live, rex, child).agents[0].harness == model.Harness.Pi
+            assert rig.read(mut live, rex, pane(r#"{"pid":202,"name":"bash"}"#, status)).agents.is_empty()
+        }
+    }
+}
+
+test "the newest status counts, and each state has its text" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { rig, mut live, rex =>
+            let process = r#"{"pid":301,"name":"pi"}"#
+            for (state, status, activity) in [
+                ("working", model.Status.Running, "Read code")
+                ("blocked", .Asking, "Waits for your permission")
+                ("done", .Succeeded, "Done. Your turn")
+                ("error", .Failed, "Read code")
+                ("idle", .Pending, "Idle. Waits for your next message")
+                ("unknown", .Pending, "Idle. Waits for your next message")
+            ] {
+                let one = record(state, r#","kind":"permission","reason":"auth","msg":"Read code""#)
+                let m = rig.read(mut live, rex, pane(process, "\"status\":[$one]")).agents[0].clone()
+                assert m.status == status && m.activity == activity
+            }
+            for (reason, activity) in [("auth", "Needs a password or a sign-in"), ("__proto__", "Waits for you")] {
+                let one = record("blocked", ",\"reason\":\"$reason\"")
+                assert rig.read(mut live, rex, pane(process, "\"status\":[$one]")).agents[0].activity == activity
+            }
+            let first = record("done", r#","updated_at":"2026-01-01T00:00:00Z""#)
+            let last = record("error", r#","updated_at":"2026-01-02T00:00:00Z""#)
+            let tie = record("error", r#","updated_at":"2026-01-01T00:00:00Z""#)
+            let invalid = record("blocked", r#","updated_at":"bad time""#)
+            let m = rig.read(mut live, rex, pane(process, "\"status\":[$invalid,$first,$last]")).agents[0].clone()
+            assert m.status == model.Status.Failed && m.updated_at == Option.Some(1_767_312_000_000)
+            assert rig.read(mut live, rex, pane(process, "\"status\":[$first,$tie]")).agents[0].status == model.Status.Succeeded
+            assert rig.read(mut live, rex, pane(process, "\"status\":[$invalid]")).agents[0].updated_at.is_none()
+            assert rig.read(mut live, rex, pane(process, "\"status\":[${record("working", "")}]")).agents[0].activity == "pi"
+        }
+    }
+}
+
+test "the same process in several panes shows once, in the pane with the lowest IDs" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { rig, mut live, rex =>
+            let process = r#"{"pid":401,"name":"pi"}"#
+            let b1 = pane(process, r#""session_id":"session:b","block_id":"block:0001""#)
+            let a2 = pane(process, r#""session_id":"session:a","block_id":"block:0002""#)
+            let a1 = pane(process, r#""session_id":"session:a","block_id":"block:0001""#)
+            for panes in ["$b1,$a2,$a1", "$a1,$a2,$b1"] {
+                let s = rig.read(mut live, rex, panes)
+                assert s.agents.len() == 1 && s.agents[0].id == "mayor:block:0001"
+                let .Some(link) = s.agents[0].rex else { return }
+                assert link.session_id == "session:a"
+            }
+        }
+    }
+}
+
+test "a session record belongs to one harness and one PID" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { rig, mut live, rex =>
+            let pid = rig.pid.clone()
+            let unknown = pane("{\"pid\":$pid,\"name\":\"runtime\",\"cwd\":\"/fixture/project\"}", r#""status":[]"#)
+            rig.pi_session(pid, r#""sessionId":"pi-main","status":"busy","startedAt":0,"updatedAt":0"#)
+            let m = rig.read(mut live, rex, unknown).agents[0].clone()
+            assert m.id == "mayor:pi-main" && m.status == model.Status.Running
+            assert m.started_at == Option.Some(0) && m.updated_at == Option.Some(0)
+            // Two harnesses claim the process, so only its program name can decide.
+            rig.claude_session(pid, r#""sessionId":"claude-main","status":"done""#)
+            assert rig.read(mut live, rex, unknown).agents.is_empty()
+            let named = pane("{\"pid\":$pid,\"name\":\"runtime\",\"argv0\":\"claude\"}", r#""status":[]"#)
+            m = rig.read(mut live, rex, named).agents[0].clone()
+            assert m.id == "mayor:claude-main" && m.status == model.Status.Succeeded
+            remove_file("${rig.dir}/claude/sessions/$pid.json")
+            rig.pi_session("$OTHER_PID", r#""sessionId":"unrelated","status":"busy","cwd":"/fixture/project""#)
+            let pi = pane("{\"pid\":$pid,\"name\":\"runtime\",\"argv0\":\"pi\",\"cwd\":\"/fixture/project\"}", r#""status":[]"#)
+            assert rig.read(mut live, rex, pi).agents[0].id == "mayor:block:1001"
+        }
+    }
+}
+
+test "names and descriptions come from the pane or the record, not from a tool" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { rig, mut live, rex =>
+            let pid = rig.pid.clone()
+            let chain = "\"ancestors\":[{\"pid\":$pid,\"name\":\"node\",\"argv0\":\"pi\"}],\"session_label\":\"\",\"status\":[]"
+            let tool = r#"{"pid":501,"name":"bash","cwd":"/fixture/tool"}"#
+            let m = rig.read(mut live, rex, pane(tool, "$chain,\"title\":\"Pi task\"")).agents[0].clone()
+            assert m.name == "Pi" && m.description == "" && m.project_id == "name:unknown" && m.worktree.is_none()
+            rig.pi_session(pid, r#""sessionId":"pi-main","name":"Metadata name","cwd":"/fixture/metadata-project","status":"busy""#)
+            m = rig.read(mut live, rex, pane(tool, "$chain,\"title\":\"Other\"")).agents[0].clone()
+            assert m.name == "Metadata name" && m.description == "Metadata name" && m.project_name == "metadata-project"
+            let claude = pane(r#"{"pid":502,"name":"claude"}"#, r#""title":"Claude title","session_label":"","status":[]"#)
+            m = rig.read(mut live, rex, claude).agents[0].clone()
+            assert m.name == "Claude" && m.description == "Claude title"
+        }
+    }
+}
+
+test "transcripts fill both kinds of mayors, and nested Pi agents know who started them" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { rig, mut live, rex =>
+            let pid = rig.pid.clone()
+            write_file("${rig.dir}/main-pi.jsonl", """
+                {"type":"session","cwd":"/fixture/pi"}
+                {"type":"model_change","modelId":"pi-model"}
+                {"type":"thinking_level_change","thinkingLevel":"high"}
+                {"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"r","name":"read","arguments":{"path":"file.txt"}}]}}
+                """)
+            rig.pi_session(pid, "\"sessionId\":\"pi-main\",\"name\":\"Pi metadata\",\"status\":\"idle\",\"sessionFile\":\"${rig.dir}/main-pi.jsonl\"")
+            rig.claude_session("$OTHER_PID", r#""sessionId":"claude-main","cwd":"/fixture/claude""#)
+            write_file("${rig.dir}/claude/projects/p/claude-main.jsonl", """
+                {"type":"api-request","params":{"model":"claude-model","output_config":{"effort":"medium"}}}
+                {"message":{"role":"assistant","content":[{"type":"tool_use","id":"c","name":"Read","input":{"file_path":"file.txt"}}]}}
+                """)
+            for (id, tool_use) in [("pi-parent", "null"), ("pi-child", "\"spawn-1\"")] {
+                write_file("${rig.dir}/pi/fleet/subagents/pi-main/$id.meta.json", "{\"sessionId\":\"$id\",\"rootSession\":\"pi-main\",\"sessionDir\":\"${rig.dir}\",\"startedAt\":${rig.now},\"toolUseId\":$tool_use}")
+            }
+            write_file("${rig.dir}/t_pi-parent.jsonl", r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"spawn-1","name":"agent","arguments":{"agent":"test","task":"child"}}]}}"#)
+            let pi = pane("{\"pid\":$pid,\"name\":\"node\",\"argv0\":\"pi\"}", r#""status":[]"#)
+            let claude = pane("{\"pid\":$OTHER_PID,\"name\":\"claude\"}", r#""block_id":"block:2","status":[]"#)
+            let s = rig.read(mut live, rex, "$pi,$claude")
+            for (id, name, effort) in [("mayor:pi-main", "pi-model", "high"), ("mayor:claude-main", "claude-model", "medium")] {
+                let mayor = with_id(s, id)
+                assert mayor.recent.len() == 1 && mayor.recent[0].tool == "Read" && !mayor.thinking
+                assert mayor.model == Option.Some(name.clone()) && mayor.effort == Option.Some(effort.clone())
+            }
+            assert with_id(s, "pi-child").spawned_by == Option.Some("pi-parent")
+            assert with_id(s, "pi-child").parent_id == Option.Some("mayor:pi-main")
+            assert with_id(s, "pi-parent").spawned_by.is_none()
+        }
+    }
+}
+
+test "after Rex answered once, sessions outside Rex stay hidden" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { rig, mut live, rex =>
+            write_file("${rig.dir}/help.fail", "unavailable")
+            rig.pi_session(rig.pid, r#""sessionId":"outside","status":"busy""#)
+            write_file("${rig.dir}/pi/fleet/subagents/outside/a.meta.json", "{\"sessionId\":\"agent\",\"rootSession\":\"outside\",\"startedAt\":${rig.now}}")
+            assert live.read(rex).agents.len() == 2
+            remove_file("${rig.dir}/help.fail")
+            step(2000)
+            assert live.read(rex).agents.len() == 3
+            write_file("${rig.dir}/snapshot.fail", "offline")
+            step(10_000)
+            let s = live.read(rex)
+            assert s.agents.is_empty() && s.projects.is_empty()
+        }
+    }
+}
+
+test "agents fall asleep, finish and disappear with time" {
+    let info = Info { open_tools: 1 }
+    assert running_status(ACTIVE_MS - 1, 0) == model.Status.Running
+    assert running_status(ACTIVE_MS, 0) == model.Status.Pending
+    assert running_status(OPEN_TOOL_MS - 1, info.open_tools) == model.Status.Running
+    assert running_status(OPEN_TOOL_MS, info.open_tools) == model.Status.Pending
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { rig, mut live, _rex =>
+            let base = "${rig.dir}/claude/projects/p/s/subagents/agent"
+            for (id, text) in [("done", "Done."), ("asks", "BLOCKED: Which?")] {
+                write_file("$base-$id.meta.json", r#"{"finished":true}"#)
+                write_file("$base-$id.jsonl", "{\"message\":{\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}}")
+            }
+            assert live.scanner.claude_agents(rig.now + 1000).len() == 2
+            assert live.scanner.claude_agents(rig.now + KEEP_FINISHED_MS + 60_000).len() == 1
+            assert live.scanner.claude_agents(rig.now + ABANDONED_MS + 60_000).is_empty()
+        }
+    }
+}
+
+test "the worktrees of a repository share one project" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { rig, mut _live, _rex =>
+            let repo = "${rig.dir}/repo"
+            git(["init", "-q", "-b", "main", repo.clone()])
+            git(["-C", repo.clone(), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"])
+            git(["-C", repo.clone(), "worktree", "add", "-q", "-b", "feat/a", "${rig.dir}/tree"])
+            let projects = Projects.new(rig.dir)
+            projects.load([repo.clone(), "~/tree", "/nonexistent/old"])
+            let .Some(main) = projects.find(repo) else { return assert false }
+            let .Some(tree) = projects.find("~/tree") else { return assert false }
+            let .Some(old) = projects.find("/nonexistent/old") else { return assert false }
+            assert main.main && main.resolved && main.project_name == "repo" && main.branch == Option.Some("main")
+            assert !tree.main && tree.project_id == main.project_id && tree.branch == Option.Some("feat/a")
+            assert !old.resolved && old.project_id == "name:old" && old.worktree == "/nonexistent/old"
+        }
+    }
+}

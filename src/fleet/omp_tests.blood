@@ -1,0 +1,119 @@
+namespace fleet
+
+priv const MAIN_ID: str = "01a2d208-4553-73e1-988e-4509745ffdb7"
+priv const OTHER_ID: str = "01a2d201-757d-7712-a0af-c94489c82cf9"
+
+priv const MAIN: str = """
+    {"type":"title","v":1,"title":"Build it","updatedAt":"2026-01-01T00:00:00Z","pad":"   "}
+    {"type":"session","version":3,"id":"$MAIN_ID","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/work"}
+    {"type":"model_change","timestamp":"2026-01-01T00:00:00Z","model":"anthropic/claude-opus-5-6"}
+    {"type":"thinking_level_change","timestamp":"2026-01-01T00:00:00Z","thinkingLevel":"medium"}
+    {"type":"custom","customType":"tool_execution_start","data":{"toolCallId":"a"}}
+    {"type":"something_new","message":"text","data":[1,2]}
+    {"type":"message","timestamp":"2026-01-01T00:00:01Z","message":{"role":"assistant","model":"claude-opus-5-6","stopReason":"toolUse","content":[{"type":"thinking","thinking":"hm"},{"type":"toolCall","id":"a","name":"bash","arguments":{"command":"git log","i":"Reading the history"},"intent":"Reading the history"},{"type":"toolCall","id":"b","name":"eval","arguments":{"language":"py","code":"1","title":"Count the files"}},{"type":"toolCall","id":"c","name":"task","arguments":{"i":"Starting two builders","tasks":[]}}]}}
+    {"type":"message","message":{"role":"toolResult","toolCallId":"a","toolName":"bash","content":[]}}
+    {"type":"mess
+    """
+
+/// One agent transcript. `lines` come after its brief.
+priv fn agent_lines(id: str, agent: str, task: str, lines: str) -> str {
+    """
+    {"type":"title","v":1,"title":""}
+    {"type":"session","version":3,"id":"$id","timestamp":"2026-01-01T00:00:02.000Z","cwd":"/work"}
+    {"type":"session_init","systemPrompt":["${std.text.repeat("x", 40_000)}"],"task":"$task","agent":"$agent","parentToolCallId":"c"}
+    $lines
+    """
+}
+
+priv const WORKS: str = r#"{"type":"message","timestamp":"2026-01-01T00:00:03Z","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"x","name":"read","arguments":{"path":"/work/a.ts"}}]}}"#
+priv const REPORT: str = r#"{"type":"message","timestamp":"2026-01-01T00:00:04Z","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"All done."}]}}"#
+priv const EXIT: str = r#"{"type":"custom","customType":"session_exit","timestamp":"2026-01-01T00:00:09Z","data":{"reason":"dispose"}}"#
+
+priv fn omp_info(lines: Vec<str>) -> Info {
+    info_of([], parse_lines(std.text.join(lines, "\n"), false, .Omp), "/home/me", .Omp)
+}
+
+test "an omp transcript shows the intent of each step" {
+    let records = parse_lines(MAIN, false, .Omp)
+    let info = info_of(parse_lines(MAIN, false, .Omp), move records, "/home/me", .Omp)
+    assert info.cwd == "/work" && info.model == "claude-opus-5-6" && info.effort == "medium"
+    assert info.started_at == Option.Some(1_767_225_600_000)
+    assert info.recent.len() == 3
+    assert info.recent[2].tool == "Bash" && info.recent[2].kind == model.Activity.Git && info.recent[2].detail == "Reading the history"
+    assert info.recent[1].kind == model.Activity.Shell && info.recent[1].detail == "Count the files"
+    assert info.recent[0].kind == model.Activity.Delegate && info.open_tools == 2 && info.ended_at.is_none()
+}
+
+test "the last report of omp counts, and new work makes it obsolete" {
+    let asks = r#"{"type":"message","timestamp":"2026-01-01T00:00:04Z","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"BLOCKED: Which one?"}]}}"#
+    let fails = r#"{"type":"message","timestamp":"2026-01-01T00:00:05Z","message":{"role":"assistant","stopReason":"error","content":[]}}"#
+    let prompt = r#"{"type":"message","timestamp":"2026-01-01T00:00:06Z","message":{"role":"user","content":[{"type":"text","text":"Go on"}]}}"#
+    assert omp_info([WORKS, asks.clone(), REPORT]).handback == "All done."
+    assert omp_info([WORKS, REPORT]).ended_at == Option.Some(1_767_225_604_000)
+    assert omp_info([WORKS, REPORT, EXIT]).ended_at == Option.Some(1_767_225_604_000)
+    assert omp_info([WORKS, REPORT, WORKS]).ended_at.is_none() && omp_info([WORKS, REPORT, WORKS]).handback == ""
+    assert omp_info([WORKS, REPORT, prompt]).ended_at.is_none()
+    assert omp_info([fails.clone()]).ended_at.is_none() && !omp_info([fails, REPORT]).failed
+    let cut_off = omp_info([WORKS, EXIT])
+    assert cut_off.ended_at.is_some() && finished_status(cut_off.failed, cut_off.handback) == model.Status.Failed
+    let question = omp_info([asks])
+    assert finished_status(question.failed, question.handback) == model.Status.Asking
+}
+
+test "only main transcripts have a session ID in their name" {
+    assert session_id_of("/s/2026-01-01T00-00-00-000Z_$MAIN_ID.jsonl") == Option.Some(MAIN_ID)
+    for name in ["/s/Server.jsonl", "/s/changes.jsonl", "/s/$MAIN_ID.jsonl", "/s/x_$MAIN_ID.md", "/s/x_01a2d208x4553-73e1-988e-4509745ffdb7.jsonl"] {
+        assert session_id_of(name).is_none()
+    }
+}
+
+priv const OMP_PROCESS: str = r#"{"pid":101,"name":"omp","cwd":"/work"}"#
+
+test "omp mayors and their nested agents show their steps" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { rig, mut live, rex =>
+            let sessions = "${rig.dir}/sessions/-work"
+            let main = "$sessions/2026-01-01T00-00-00-000Z_$MAIN_ID"
+            let report = REPORT.replace("2026-01-01T00:00:04Z", std.time.format_rfc3339(std.time.Timestamp { ns: rig.now * 1_000_000 }))
+            write_file("$main.jsonl", MAIN)
+            write_file("$main/changes.jsonl", "{\"tool\":\"edit\"}\n")
+            write_file("$main/local/0.log", "x")
+            write_file("$main/Fix_Parser.jsonl", agent_lines("agent-1", "task", "Complete assignment thoroughly:\\n\\n# Target\\nFix the `parser`.", "$WORKS\n$report\n$EXIT"))
+            write_file("$main/Scout.jsonl", agent_lines("agent-2", "scout", "", WORKS))
+            write_file("$main/Scout/Child.jsonl", agent_lines("agent-3", "task", "Look", WORKS))
+            // Another session of the same folder is newer, but this process does not have it open.
+            write_file("$sessions/2026-01-02T00-00-00-000Z_$OTHER_ID.jsonl", MAIN)
+            write_file("${rig.dir}/lsof.out", "p101\nn/dev/ttys000\nn$main.jsonl\nn$main/Scout.jsonl\np102\nn/work\n")
+            let s = rig.read(mut live, rex, pane(OMP_PROCESS, r#""status":[{"app":"omp","state":"working","owner":{"pid":101,"name":"omp"}}]"#))
+            assert s.agents.len() == 4
+            let mayor = with_id(s, "mayor:block:1001")
+            assert mayor.recent.len() == 3 && mayor.model == Option.Some("claude-opus-5-6") && mayor.status == model.Status.Running
+            let fixer = with_id(s, "agent-1")
+            assert fixer.status == model.Status.Succeeded && fixer.finished_at == Option.Some(rig.now) && fixer.handback == Option.Some("All done.")
+            assert fixer.description == "Fix Parser: Fix the parser." && fixer.agent_type == "task"
+            assert fixer.parent_id == Option.Some("mayor:block:1001") && fixer.spawned_by.is_none() && fixer.harness == model.Harness.Omp
+            let scout = with_id(s, "agent-2")
+            assert scout.status == model.Status.Running && scout.agent_type == "scout" && scout.description == "Scout"
+            assert scout.recent[0].detail == "Reads a.ts"
+            let child = with_id(s, "agent-3")
+            assert child.spawned_by == Option.Some("agent-2") && child.parent_id == Option.Some("mayor:block:1001")
+            assert std.text.contains(read_file("${rig.dir}/log"), "lsof -w -n -P -a -p 101 -Fn\n")
+        }
+    }
+}
+
+test "an omp pane without an open transcript has no steps" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_fleet { rig, mut live, rex =>
+            write_file("${rig.dir}/sessions/-work/x_$MAIN_ID.jsonl", MAIN)
+            let s = rig.read(mut live, rex, pane(OMP_PROCESS, r#""status":[]"#))
+            assert s.agents.len() == 1 && s.agents[0].recent.is_empty() && s.agents[0].id == "mayor:block:1001"
+            // omp opens its transcript later. The next look is some seconds after the last one.
+            write_file("${rig.dir}/lsof.out", "p101\nn${rig.dir}/sessions/-work/x_$MAIN_ID.jsonl\n")
+            assert rig.read(mut live, rex, pane(OMP_PROCESS, r#""status":[]"#)).agents[0].recent.is_empty()
+            step(LINK_MS)
+            let later = live.read(rex)
+            assert later.agents[0].recent.len() == 3 && later.agents[0].id == "mayor:block:1001"
+        }
+    }
+}

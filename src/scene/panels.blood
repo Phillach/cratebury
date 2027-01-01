@@ -1,0 +1,508 @@
+/// The panels as HTML. Everything from outside goes through `esc`.
+namespace scene
+
+pub fn esc(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let entity = match s.byte(i) {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            '\'' => "&#39;"
+            _ => continue
+        }
+        out.push(s[from..i])
+        out.push(entity)
+        from = i + 1
+    }
+    out.push(s[from..])
+    out
+}
+
+/// In the order of the counts.
+priv const STATUSES: [model.Status; 5] = [.Asking, .Running, .Succeeded, .Pending, .Failed]
+
+/// The name of a status in the stylesheet.
+priv fn css(s: model.Status) -> str {
+    match s {
+        .Running => "running"
+        .Asking => "asking"
+        .Pending => "pending"
+        .Succeeded => "succeeded"
+        .Failed => "failed"
+    }
+}
+
+priv fn status_label(m: model.Member) -> str {
+    match m.status {
+        .Running => "Working"
+        .Asking => "Needs you"
+        .Pending => "Resting"
+        .Succeeded => if is_mayor(m) { "Your turn" } else { "Done" }
+        .Failed => "Stopped"
+    }
+}
+
+priv fn is_mayor(m: model.Member) -> bool { m.kind == model.Role.Mayor }
+priv fn is_finished(m: model.Member) -> bool { m.status == model.Status.Succeeded || m.status == model.Status.Failed }
+
+priv fn dot(s: model.Status) -> str { "<span class=\"status-dot\" data-status=\"${css(s)}\"></span>" }
+
+priv fn hex(color: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('#')
+    out.push_hex(color.to_u64(), 6, .Lower)
+    out.to_str_ascii() ?? "#000000"
+}
+
+/// A time of day. The page writes it the way the user's system does.
+priv fn clock(at: i64) -> str { "<time data-at=\"$at\"></time>" }
+
+priv fn duration(from: Option<i64>, to: i64) -> str {
+    let .Some(start) = from else { return "Unknown" }
+    let minutes = std.num.max<i64>(0, (to.saturating_sub(start).saturating_add(30_000)) / 60_000)
+    if minutes < 1 { return "Less than 1 min" }
+    if minutes < 60 { return "$minutes min" }
+    "${minutes / 60} h ${minutes % 60} min"
+}
+
+/// `claude-opus-4-5-20251101` becomes `Claude Opus 4.5`, and other models lose their provider.
+priv fn model_name(id: str) -> str {
+    let parts = id.split("-")
+    if parts.len() >= 4 && parts[0] == "claude" && is_number(parts[2]) && is_number(parts[3]) {
+        let family = match parts[1] {
+            "opus" => "Opus"
+            "sonnet" => "Sonnet"
+            "haiku" => "Haiku"
+            "fable" => "Fable"
+            _ => ""
+        }
+        if !family.is_empty() { return "Claude $family ${parts[2]}.${parts[3]}" }
+    }
+    let slash = id.find("/") ?? return id.clone()
+    if slash == 0 { id.clone() } else { id[slash + 1..].clone() }
+}
+
+priv fn is_number(s: str) -> bool { !s.is_empty() && s.skip_bytes(0, std.text.is_ascii_digit) == s.len() }
+
+priv fn effort_name(effort: str) -> str {
+    match effort {
+        "off" => "Off"
+        "minimal" => "Minimal"
+        "low" => "Low"
+        "medium" => "Medium"
+        "high" => "High"
+        "xhigh" => "Extra high"
+        "max" => "Max"
+        _ => effort.clone()
+    }
+}
+
+/// The last three folders of a long path.
+priv fn short_path(path: str) -> str {
+    let parts = path.split("/")
+    let n = parts.len()
+    if n > 4 { "…/${parts[n - 3]}/${parts[n - 2]}/${parts[n - 1]}" } else { path.clone() }
+}
+
+pub fn harness_name(h: model.Harness) -> str {
+    match h {
+        .Claude => "Claude Code"
+        .Pi => "Pi"
+        .Omp => "omp"
+    }
+}
+
+priv fn harness_icon(h: model.Harness) -> str {
+    match h {
+        .Claude => icon(.Claude)
+        .Pi => icon(.Pi)
+        .Omp => "<img class=\"icon\" src=\"brand/omp.svg\" alt=\"\" />"
+    }
+}
+
+priv fn count_label(s: model.Status) -> str {
+    match s {
+        .Running => "working"
+        .Asking => "needs you"
+        .Pending => "resting"
+        .Succeeded => "done"
+        .Failed => "stopped"
+    }
+}
+
+/// How many crates have each status. Only the working ones show a zero.
+pub fn counts_html(t: Town) -> str {
+    let out = ""
+    for s in STATUSES {
+        let n: u64 = 0
+        for p in t.people {
+            if p.shows() && p.member.status == s { n += 1 }
+        }
+        if n == 0 && s != model.Status.Running { continue }
+        let label = count_label(s)
+        out.push("<li title=\"$n $label\">${dot(s)}<strong>$n</strong><span class=\"count-label\"> $label</span></li>")
+    }
+    out
+}
+
+/// The legend of the worktrees, or nothing when the project has only one.
+pub fn worktrees_html(t: Town) -> str {
+    if t.groups.len() < 2 { return "" }
+    let out = "<h3>Worktrees</h3>"
+    for g in t.groups {
+        let chips: Vec<str> = []
+        if g.counts.asking > 0 { chips.push("${g.counts.asking} ${count_label(.Asking)}") }
+        if g.counts.running > 0 { chips.push("${g.counts.running} ${count_label(.Running)}") }
+        if g.counts.done > 0 { chips.push("${g.counts.done} ${count_label(.Succeeded)}") }
+        if g.counts.pending > 0 { chips.push("${g.counts.pending} ${count_label(.Pending)}") }
+        let name = g.branch ?? short_path(g.path)
+        let pressed = if t.filter is .Some(f) { f == g.path } else { false }
+        let main = if g.main { " <em>main folder</em>" } else { "" }
+        out.push("<button class=\"worktree\" data-worktree=\"${esc(g.path)}\" aria-pressed=\"$pressed\" title=\"${esc(g.path)}\">")
+        out.push("${flag_svg(.Some(g.color))}<span class=\"worktree-text\"><span class=\"worktree-name\">${esc(name)}$main</span>")
+        out.push("<span class=\"worktree-counts\">${std.text.join(chips, ", ")}</span></span></button>")
+    }
+    if t.filter.is_some() { out.push("<p class=\"worktree-hint\">Click again to show all worktrees.</p>") }
+    out
+}
+
+pub fn visible_count(t: Town) -> u64 {
+    let n: u64 = 0
+    for p in t.people {
+        if p.shows() { n += 1 }
+    }
+    n
+}
+
+/// The list of crates, in the order of `Town.rows`.
+pub fn roster_html(t: Town, selected: Option<str>, now_ms: i64) -> str {
+    let out = ""
+    for row in t.rows() {
+        let p = t.people[row.person]
+        let m = p.member
+        let bubble = m.bubble(now_ms)
+        let text = if !is_mayor(m) && m.status == model.Status.Running && m.thinking && m.current.is_some() {
+            "Thinking after: ${bubble.text}"
+        } else {
+            bubble.text.clone()
+        }
+        let pressed = if selected is .Some(s) { s == m.id } else { false }
+        let nested = if row.nested { " is-nested" } else { "" }
+        let asking = if m.status == model.Status.Asking { " is-asking" } else { "" }
+        let task = if m.description.is_empty() { m.title() } else { m.description.clone() }
+        let hint = "${m.subtitle()} (${status_label(m)}): $task"
+        out.push("<button class=\"roster-item$nested$asking\" data-id=\"${esc(m.id)}\" aria-pressed=\"$pressed\" title=\"${esc(hint)}\">")
+        out.push("${pixel.portrait(p.livery, m.status, is_mayor(m))}<span class=\"roster-text\"><span class=\"roster-title\">${esc(m.title())}</span>")
+        out.push("<span class=\"roster-activity\">${flag_svg(p.flag)}${esc(text)}</span></span></button>")
+    }
+    out
+}
+
+/// The links to the villages of the other projects.
+pub fn others_html(t: Town) -> str {
+    if t.others.is_empty() { return "" }
+    let out = ""
+    for o in t.others {
+        let attention = if o.counts.asking > 0 { " data-attention" } else { "" }
+        let name = esc(o.name)
+        let (mark, hint) = if o.counts.asking > 0 { (icon(.Alert), "$name needs you. Go there") } else { ("", "Go to the $name village") }
+        out.push("<button class=\"other\" data-project=\"${esc(o.id)}\"$attention title=\"$hint\">$mark$name")
+        out.push(mini_count(.Asking, o.counts.asking))
+        out.push(mini_count(.Running, o.counts.running))
+        out.push(mini_count(.Succeeded, o.counts.done))
+        out.push(mini_count(.Pending, o.counts.pending))
+        out.push("</button>")
+    }
+    out
+}
+
+priv fn mini_count(s: model.Status, n: u64) -> str {
+    if n == 0 { "" } else { "<span class=\"mini-count\" title=\"$n ${count_label(s)}\">${dot(s)}$n</span>" }
+}
+
+priv fn Town.person(t: Town, id: str) -> Option<u64> { t.people.find_index { p => p.member.id == id } }
+
+/// Who a crate is: the top of its details. Nothing when the crate is gone.
+pub fn details_head_html(t: Town, id: str) -> Option<str> {
+    let p = t.people[t.person(id) ?? return .None]
+    let m = p.member
+    let (title, subtitle) = (m.title(), m.subtitle())
+    let role = if !is_mayor(m) { "${esc(subtitle)} <code>${esc(m.agent_type)}</code>" } else if subtitle == title { "Main session" } else { esc(subtitle) }
+    let out = "<div class=\"details-head\">${pixel.portrait(p.livery, m.status, is_mayor(m))}<div><h2>${esc(title)}</h2><p class=\"role\">$role</p>"
+    out.push("<p class=\"harness\">${harness_icon(m.harness)}${harness_name(m.harness)}</p></div>")
+    out.push("<button class=\"close\" data-close aria-label=\"Close\">${icon(.Close)}</button></div>")
+    out.push("<p class=\"status\">${dot(m.status)}${status_label(m)}</p>")
+    .Some(out)
+}
+
+/// What a crate does and did. `busy` is the pane that Rex is asked to show now.
+pub fn details_body_html(t: Town, id: str, now_ms: i64, busy: Option<str>) -> str {
+    let p = t.people[t.person(id) ?? return ""]
+    let m = p.member
+    let out = task_html(m)
+    if is_mayor(m) { mayor_details(mut out, m, now_ms, busy) } else { agent_details(mut out, t, p, now_ms, busy) }
+    if !m.recent.is_empty() {
+        out.push("<h3>Recent steps</h3><ol class=\"timeline\">")
+        for step in m.recent {
+            let at = if step.at is .Some(at) { clock(at) } else { "<time></time>" }
+            out.push("<li>${icon(activity_icon(step.kind))}<span class=\"detail\">${esc(step.detail)}</span>$at</li>")
+        }
+        out.push("</ol>")
+    }
+    children(mut out, t, m, now_ms)
+    if !is_mayor(m) && m.status != model.Status.Running {
+        if m.handback is .Some(report) { out.push("<h3>Report</h3><p class=\"handback\">${esc(report)}</p>") }
+    }
+    out
+}
+
+/// Whether the user can write to this session from here. Rex types the text into its pane.
+priv fn can_send(m: model.Member) -> bool {
+    if !is_mayor(m) || m.rex.is_none() || m.status == model.Status.Running { return false }
+    if m.ask is .Some(ask) { ask.answerable } else { m.status != model.Status.Asking }
+}
+
+/// The form that answers a main session, or nothing when it does not wait for the user.
+/// It must not depend on the time: the page replaces the form when this changes, and the text of the user is lost.
+pub fn answer_html(p: Person, round: u64) -> str {
+    let m = p.member
+    if !is_mayor(m) || m.rex.is_none() || m.status == model.Status.Running { return "" }
+    let out = "<span data-round=\"$round\" hidden></span>"
+    if m.ask is .Some(ask) {
+        if !ask.intro.is_empty() { out.push("<p class=\"intro\">${esc(plain(ask.intro))}</p>") }
+        for i in 0..ask.questions.len() {
+            if ask.answerable { question_fields(mut out, ask.questions[i], i) } else { question_text(mut out, ask.questions[i]) }
+        }
+        if !ask.outro.is_empty() { out.push("<p class=\"intro\">${esc(plain(ask.outro))}</p>") }
+        if ask.answerable {
+            if (ask.questions.find_index { q => q.kind == model.Kind.Card }).is_some() { out.push("<p class=\"note\">Cards without a choice are skipped.</p>") }
+            out.push("<input type=\"hidden\" name=\"ask\" value=\"${esc(ask.id)}\" /><button class=\"button\" type=\"submit\">Send answer</button>")
+        } else {
+            out.push("<p class=\"terminal\">This form only works in the terminal.</p>")
+        }
+        return out
+    }
+    if m.status == model.Status.Asking {
+        out.push("<p class=\"terminal\">This one needs you in the terminal.</p>")
+        return out
+    }
+    let message = plain(m.handback ?? "")
+    if !message.is_empty() {
+        out.push("<h3>Last message</h3><div class=\"message\" tabindex=\"0\" role=\"region\" aria-label=\"Last message\">${esc(message)}</div>")
+    }
+    out.push("<textarea name=\"reply\" rows=\"2\" placeholder=\"Reply\" aria-label=\"Reply\"></textarea>")
+    out.push("<button class=\"button\" type=\"submit\">Send</button>")
+    out
+}
+
+/// A card with yes and no next to each other, and a note that the user can open.
+priv fn card_fields(mut out: str, q: model.Question, i: u64) {
+    out.push("<fieldset class=\"question card\"><legend>${esc(q.title)}</legend>")
+    if !q.detail.is_empty() { out.push("<p class=\"card-detail\">${esc(q.detail)}</p>") }
+    out.push("<div class=\"card-sides\">")
+    // No stands on the left, as in the terminal.
+    for n in [1u64, 0] {
+        if n < q.choices.len() { out.push("<label class=\"choice\"><input type=\"radio\" name=\"q$i\" value=\"$n\" /><span>${esc(q.choices[n].label)}</span></label>") }
+    }
+    out.push("</div><details class=\"card-note\"><summary>Add a note</summary><textarea rows=\"2\" name=\"q$i-text\" aria-label=\"Note\"></textarea></details></fieldset>")
+}
+
+priv fn question_fields(mut out: str, q: model.Question, i: u64) {
+    if q.kind == model.Kind.Card { return card_fields(mut out, q, i) }
+    out.push("<fieldset class=\"question\"><legend>${esc(q.title)}</legend>")
+    if !q.detail.is_empty() { out.push("<p class=\"card-detail\">${esc(plain(q.detail))}</p>") }
+    if q.kind == model.Kind.Text {
+        out.push("<textarea name=\"q$i-text\" rows=\"2\" aria-label=\"Your answer\"></textarea></fieldset>")
+        return
+    }
+    let input = if q.kind == model.Kind.Many { "<input type=\"checkbox\" name=\"q$i\"" } else { "<input type=\"radio\" name=\"q$i\"" }
+    if q.kind == model.Kind.Many { out.push("<p class=\"note\">Choose one or more.</p>") }
+    for n in 0..q.choices.len() {
+        let c = q.choices[n]
+        let checked = if c.chosen { " checked" } else { "" }
+        out.push("<label class=\"choice\">$input value=\"$n\"$checked />${choice_text(c)}</label>")
+    }
+    if q.other {
+        out.push("<label class=\"choice\">$input value=\"other\" /><span>Something else</span></label>")
+        out.push("<textarea class=\"other-text\" rows=\"1\" name=\"q$i-text\" placeholder=\"Type your own\" aria-label=\"Type your own\"></textarea>")
+    }
+    out.push("</fieldset>")
+}
+
+/// A question that the user can only read here.
+priv fn question_text(mut out: str, q: model.Question) {
+    out.push("<div class=\"question\"><p class=\"question-title\">${esc(q.title)}</p>")
+    if !q.choices.is_empty() {
+        out.push("<ul>")
+        for c in q.choices { out.push("<li class=\"choice\">${choice_text(c)}</li>") }
+        out.push("</ul>")
+    }
+    out.push("</div>")
+}
+
+/// The label of an option, with a tag in place of its "(Recommended)", and its description below.
+priv fn choice_text(c: model.Choice) -> str {
+    let label = c.label.trim()
+    let recommended = label.ends_with("(Recommended)") || label.ends_with("(recommended)")
+    let out = "<span>"
+    if recommended {
+        out.push("${esc(label[..label.len() - 13].trim())} <span class=\"tag\">Recommended</span>")
+    } else {
+        out.push(esc(label))
+    }
+    if !c.description.is_empty() { out.push("<span class=\"choice-note\">${esc(c.description)}</span>") }
+    out.push("</span>")
+    out
+}
+
+/// Markdown without the signs that only a formatted text needs: bold, code and headings.
+priv fn plain(text: str) -> str {
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        if line.trim().starts_with("```") { continue }
+        let hashes = line.skip_bytes(0, is_hash)
+        let heading = hashes > 0 && hashes < line.len() && line.byte(hashes) == ' '
+        let rest = if heading { line[hashes + 1..].clone() } else { line.clone() }
+        lines.push(rest.replace("**", "").replace("`", ""))
+    }
+    std.text.join(lines, "\n").trim()
+}
+
+priv fn is_hash(c: u8) -> bool { c == '#' }
+
+/// The whole task, when the title shows only its start.
+priv fn task_html(m: model.Member) -> str {
+    let task = m.description.trim()
+    if task.is_empty() || task == m.title() { "" } else { "<p class=\"task\">${esc(task)}</p>" }
+}
+
+/// What the crate does now, in yellow when it needs the user.
+priv fn now_html(m: model.Member, text: str) -> str {
+    let asking = if m.status == model.Status.Asking { " is-asking" } else { "" }
+    "<div class=\"now$asking\">${icon(now_icon(m))}<span>${esc(text)}</span></div>"
+}
+
+priv fn fact(mut out: str, name: str, html: str) { out.push("<dt>$name</dt><dd>$html</dd>") }
+
+priv fn pane_button(mut out: str, class: str, pane: str, label: str, busy: Option<str>) {
+    let waits = if busy is .Some(b) { b == pane } else { false }
+    let state = if waits { " aria-busy=\"true\"" } else { "" }
+    out.push("<button class=\"$class pane-button\" data-pane=\"${esc(pane)}\"$state>$label</button>")
+}
+
+priv fn model_facts(mut out: str, m: model.Member) {
+    if m.model is .Some(id) { out.push("<dt>Model</dt><dd title=\"${esc(id)}\">${esc(model_name(id))}</dd>") }
+    if m.effort is .Some(effort) { fact(mut out, "Effort", esc(effort_name(effort))) }
+}
+
+priv fn mayor_details(mut out: str, m: model.Member, now_ms: i64, busy: Option<str>) {
+    if !m.activity.is_empty() {
+        out.push(now_html(m, m.activity))
+    }
+    if m.rex is .Some(rex) {
+        pane_button(mut out, if can_send(m) { "button button-quiet" } else { "button" }, rex.block_id, "Go to this pane in Rex", busy)
+    } else {
+        out.push("<p class=\"note\">This session does not run in Rex.</p>")
+    }
+    out.push("<dl class=\"facts\">")
+    if m.rex is .Some(rex) { fact(mut out, "Rex session", esc(rex.session_label ?? "")) }
+    fact(mut out, "Project", esc(m.project_name))
+    if m.worktree is .Some(w) { fact(mut out, "Folder", esc(w)) }
+    if m.branch is .Some(b) { fact(mut out, "Branch", esc(b)) }
+    model_facts(mut out, m)
+    if m.started_at.is_some() { fact(mut out, "Running for", duration(m.started_at, now_ms)) }
+    out.push("</dl>")
+}
+
+priv fn agent_details(mut out: str, t: Town, p: Person, now_ms: i64, busy: Option<str>) {
+    let m = p.member
+    let bubble = m.bubble(now_ms)
+    let now = match m.status {
+        .Running => if m.thinking && m.current.is_some() { "Thinking. Last step: ${bubble.text}" } else { bubble.text.clone() }
+        .Pending => bubble.text.clone()
+        .Asking => "This agent stopped with a question for you."
+        .Succeeded => "This agent finished and gave its report."
+        .Failed => "This agent stopped without a report."
+    }
+    out.push("${now_html(m, now)}<dl class=\"facts\">")
+    let parent = if m.parent_id is .Some(id) { t.people.find_index { o => o.member.id == id } } else { Option<u64>.None }
+    if parent is .Some(i) {
+        let boss = t.people[i].member
+        fact(mut out, "Started by", "<button class=\"link\" data-select=\"${esc(boss.id)}\">${icon(.Crown)}${esc(boss.title())}</button>")
+    } else if m.parent_name is .Some(name) {
+        fact(mut out, "Started by", "${icon(.Crown)}${esc(name)}")
+    }
+    if !m.project_name.is_empty() { fact(mut out, "Project", esc(m.project_name)) }
+    if m.branch is .Some(b) { fact(mut out, "Branch", "${flag_svg(p.flag)}${esc(b)}") }
+    if !m.is_main_worktree {
+        if m.worktree is .Some(w) { fact(mut out, "Worktree", esc(w)) }
+    }
+    model_facts(mut out, m)
+    fact(mut out, "Started", if m.started_at is .Some(at) { clock(at) } else { "Unknown" })
+    fact(mut out, if m.finished_at.is_some() { "Took" } else { "Running for" }, duration(m.started_at, m.finished_at ?? now_ms))
+    out.push("</dl>")
+    if parent is .Some(i) {
+        if t.people[i].member.rex is .Some(rex) {
+            pane_button(mut out, "button button-quiet", rex.block_id, "Go to its main session in Rex", busy)
+        }
+    }
+}
+
+/// The agents that `m` started: those at work, then the finished ones with the newest first.
+priv fn children(mut out: str, t: Town, m: model.Member, now_ms: i64) {
+    let working = ""
+    let finished: Vec<u64> = []
+    for i in 0..t.people.len() {
+        let c = t.people[i].member
+        let parent = if is_mayor(m) { c.parent_id } else { c.spawned_by }
+        let mine = if parent is .Some(id) { id == m.id } else { false }
+        if !mine { continue }
+        if is_finished(c) { finished.push(i) } else { working.push(child(c, c.bubble(now_ms).text)) }
+    }
+    if !working.is_empty() { out.push("<h3>Agents at work</h3><ul class=\"timeline children\">$working</ul>") }
+    if finished.is_empty() { return }
+    finished.sort_by { a, b => (t.people[b].member.finished_at ?? 0).cmp(t.people[a].member.finished_at ?? 0) }
+    out.push("<h3>Finished agents</h3><ul class=\"timeline children\">")
+    for i in finished {
+        let c = t.people[i].member
+        let text = if c.handback is .Some(report) {
+            summary(report)
+        } else if c.status == model.Status.Failed {
+            "Stopped without a report"
+        } else {
+            "Done"
+        }
+        out.push(child(c, text))
+    }
+    out.push("</ul>")
+}
+
+priv fn child(c: model.Member, text: str) -> str {
+    "<li><button class=\"link\" data-select=\"${esc(c.id)}\">${esc(c.title())}</button>${dot(c.status)}<span class=\"detail\">${esc(c.subtitle())}: ${esc(text)}</span></li>"
+}
+
+/// The first 90 characters of a report on one line.
+priv fn summary(report: str) -> str {
+    let out = ""
+    let gap = false
+    let n: u64 = 0
+    for c in report.chars() {
+        let code: u32 = c
+        if code == 32 || (code >= 9 && code <= 13) {
+            gap = true
+            continue
+        }
+        if n >= 90 { break }
+        if gap {
+            out.push(" ")
+            n += 1
+        }
+        gap = false
+        out.push_char(c)
+        n += 1
+    }
+    out
+}

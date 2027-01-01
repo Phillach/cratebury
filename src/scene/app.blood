@@ -1,0 +1,745 @@
+/// The logic of the page: what it shows, what the user chose, and what happens in each frame.
+namespace scene
+
+/// What the page knows before it starts: its address and its storage.
+@derive(std.Json)
+pub struct Config { priv params: Params = Params {}, priv stored: Stored = Stored {} }
+
+@derive(std.Json)
+priv struct Params {
+    demo: Option<str> = .None,
+    /// A fixed time of day, such as `19.5`.
+    hour: Option<str> = .None,
+    timescale: Option<str> = .None,
+    project: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct Stored {
+    @std.Json(rename: "cratebury:project")
+    live: Option<str> = .None,
+    @std.Json(rename: "cratebury:demo-project")
+    demo: Option<str> = .None,
+}
+
+/// The data attributes of a button.
+@derive(std.Json)
+priv struct Click {
+    id: Option<str> = .None,
+    select: Option<str> = .None,
+    worktree: Option<str> = .None,
+    project: Option<str> = .None,
+    pane: Option<str> = .None,
+    close: Option<str> = .None,
+    toggle: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct PaneRequest { @std.Json(rename: "blockId") block_id: str }
+
+/// The body of `/api/answer` and `/api/reply`.
+@derive(std.Json)
+priv struct Message {
+    @std.Json(rename: "blockId")
+    block_id: str,
+    ask: str = "",
+    answers: Vec<model.Answer> = [],
+    text: str = "",
+}
+
+/// A message on its way: the title of the agent, and the question that it answers.
+priv struct Sending { title: str, ask: Option<str> }
+
+@derive(std.Json)
+priv struct PaneAnswer { ok: bool = false, error: Option<str> = .None, hint: Option<str> = .None }
+
+/// How the page goes to the village of another project: behind a curtain.
+priv enum Trip { None, Closing { project: str, since: f64 }, Opening { since: f64 } }
+
+/// How long the curtain closes or opens, in milliseconds.
+priv const CURTAIN_MS: f64 = 380.0
+/// The middle of the village, and the size that fits into the window.
+priv const HOME: pixel.Point = pixel.Point { x: 306.0, y: 140.0 }
+priv const HOME_SIZE: (f64, f64) = (362.0, 296.0)
+/// How far the selected crate may walk from the middle of the view before the view follows.
+priv const LEASH: f64 = 28.0
+/// How many characters of the text box appear in a second, and how long a text without a selection stays.
+priv const TYPE_SPEED: f64 = 45.0
+priv const TALK_MS: f64 = 6000.0
+/// The picture changes 30 times in a second, which is enough for pixel art.
+priv const PAINT_MS: f64 = 30.0
+
+/// What the desktop program asked for. It waits for the first state and for the end of a trip.
+priv enum Wish { Agent { id: str }, Project { id: str } }
+
+priv struct Nodes {
+    root: Node,
+    scene: Node,
+    name: Node,
+    connection: Node,
+    others: Node,
+    counts: Node,
+    stack: Node,
+    toggle: Node,
+    roster: Node,
+    worktrees: Node,
+    details: Node,
+    head: Node,
+    answer: Node,
+    body: Node,
+    empty: Node,
+    toast: Node,
+    talk: Node,
+}
+
+/// The size of the window in CSS pixels.
+@derive(Copy)
+priv struct Size { width: f64, height: f64 }
+
+pub struct App {
+    priv demo: bool,
+    priv hour: Option<f64>,
+    priv time_scale: f64,
+    priv size: Size = Size { width: 1.0, height: 1.0 },
+    /// Device pixels in a CSS pixel.
+    priv density: f64 = 1.0,
+
+    priv village: pixel.Village,
+    priv signs: Vec<pixel.Sign> = pixel.signs(),
+    priv picture: pixel.Picture = pixel.Picture.new(1, 1),
+    priv painted: f64 = 0.0,
+
+    /// The point of the village in the middle of the part without panels.
+    priv eye: pixel.Point = HOME,
+    /// Whether the user moved the view, so that it does not go back by itself.
+    priv roaming: bool = false,
+    /// How many steps the user zoomed in or out.
+    priv steps: i32 = 0,
+    priv wheel: f64 = 0.0,
+    /// The middle of the part without panels, in CSS pixels.
+    priv middle: f64 = 0.0,
+    priv trip: Trip = .None,
+    /// Where the pointer went down, and where it was last.
+    priv pressed: Option<pixel.Point> = .None,
+    priv dragged: pixel.Point = HOME,
+    priv pointing: bool = false,
+    priv hovered: Option<str> = .None,
+
+    priv state: Option<model.State> = .None,
+    /// Whether the state changed and the village does not show it yet.
+    priv stale: bool = false,
+    priv first: bool = true,
+    priv town: Town = Town {},
+    priv colors: model.SessionColors = model.SessionColors.new(),
+    priv focus: Option<str> = .None,
+    priv focus_name: Option<str>,
+    priv filter: Option<str> = .None,
+    priv selected: Option<str> = .None,
+    priv wish: Option<Wish> = .None,
+    priv busy_pane: Option<str> = .None,
+    /// What the page sends to an agent now.
+    priv sending: Option<Sending> = .None,
+    /// Counts the sent messages, so that the form starts empty again after each one.
+    priv round: u64 = 0,
+    /// The question that was answered here, until the agent goes on.
+    priv answered: Option<str> = .None,
+
+    priv nodes: Nodes,
+    priv tags: Tags = Tags {},
+    /// Whether the panels need new HTML.
+    priv dirty: bool = false,
+    priv collapsed: bool = false,
+    /// The text of the text box, and when it started.
+    priv talk: str = "",
+    priv talk_since: f64 = 0.0,
+
+    /// The clock of the page in milliseconds.
+    priv now: f64 = 0.0,
+    priv last_tick: f64 = 0.0,
+    priv toast_until: f64 = 0.0,
+}
+
+pub fn App.new(config: str) -> App needs { Page } {
+    let Config { params, stored } = std.json.decode<Config>(config) ?? Config {}
+    let demo = params.demo.is_some()
+    let app = App {
+        demo
+        village: pixel.Village.new()
+        hour: number(params.hour)
+        time_scale: std.num.clamp<f64>(number(params.timescale) ?? 1.0, 0.0, 100.0)
+        focus_name: if params.project.is_some() { params.project } else if demo { stored.demo } else { stored.live }
+        nodes: Nodes.find()
+    }
+    app.connection(if demo { "demo" } else { "connecting" })
+    Page.listen(if demo { "/events?demo" } else { "/events" })
+    app
+}
+
+priv fn number(text: Option<str>) -> Option<f64> {
+    let x = std.num.parse_f64(text?) ?? return .None
+    if std.f64.is_finite(x) { .Some(x) } else { .None }
+}
+
+priv fn Nodes.find() -> Nodes needs { Page } {
+    Nodes {
+        root: Node.find("page", false)
+        scene: Node.find("scene", false)
+        name: Node.find("project-name", true)
+        connection: Node.find("connection", false)
+        others: Node.find("others", true)
+        counts: Node.find("counts", false)
+        stack: Node.find("left-stack", false)
+        toggle: Node.find("roster-toggle", false)
+        roster: Node.find("roster", false)
+        worktrees: Node.find("worktrees", true)
+        details: Node.find("details", true)
+        head: Node.find("details-head", false)
+        answer: Node.find("answer", true)
+        body: Node.find("details-body", false)
+        empty: Node.find("empty", true)
+        toast: Node.find("toast", true)
+        talk: Node.find("talk", true)
+    }
+}
+
+/// Handles one event of the page. `text` and the numbers depend on the event.
+pub fn App.event(mut a: App, name: str, text: str, x: f64, y: f64, id: f64, flags: u32) needs { Page } {
+    match name {
+        "pointerdown" => {
+            a.pressed = .Some(pixel.Point { x, y })
+            a.dragged = pixel.Point { x, y }
+        }
+        "pointermove" => if a.pressed is .Some(from) { a.drag(from, x, y) } else if flags & 32 == 0 { a.hover(x, y) }
+        "pointerup" => {
+            if a.pressed is .Some(from) {
+                if std.f64.hypot(x - from.x, y - from.y) <= CLICK_RADIUS && a.trip is .None { a.select(a.village.pick(a.village_point(x, y))) }
+            }
+            a.pressed = .None
+        }
+        "pointercancel" => { a.pressed = .None }
+        "wheel" => a.scroll(y)
+        "click" => a.click(text)
+        "key" => if text == "Escape" {
+            a.select(.None)
+            a.roaming = false
+            a.steps = 0
+        }
+        "resize" => a.resize(Size { width: std.f64.max(x, 1.0), height: std.f64.max(y, 1.0) }, id)
+        "open" => a.connection(if a.demo { "demo" } else { "live" })
+        "offline" => a.connection("offline")
+        "fleet" => a.receive(text)
+        "posted" => a.pane_answered(text)
+        "submit" => a.submit(text)
+        "sent" => a.message_sent(text)
+        "focus-agent" => { a.wish = .Some(.Agent { id: text.clone() }) }
+        "hour" => { a.hour = number(.Some(text.clone())) }
+        "focus-project" => { a.wish = .Some(.Project { id: text.clone() }) }
+        _ => Page.warn("Unknown event: $name")
+    }
+}
+
+/// How far the pointer may move during a click, in CSS pixels.
+priv const CLICK_RADIUS: f64 = 5.0
+
+priv fn App.drag(mut a: App, from: pixel.Point, x: f64, y: f64) {
+    if !a.roaming && std.f64.hypot(x - from.x, y - from.y) <= CLICK_RADIUS { return }
+    let scale = a.density / a.zoom().to_f64()
+    a.roaming = true
+    a.eye = pixel.Point { x: a.eye.x - (x - a.dragged.x) * scale, y: a.eye.y - (y - a.dragged.y) * scale }
+    a.dragged = pixel.Point { x, y }
+}
+
+/// Zooms one step for each notch of a wheel.
+priv fn App.scroll(mut a: App, by: f64) {
+    a.wheel += by
+    if std.f64.abs(a.wheel) < 60.0 { return }
+    let before = a.zoom()
+    let steps = a.steps
+    a.steps += if a.wheel < 0.0 { 1 } else { -1 }
+    a.wheel = 0.0
+    if a.zoom() == before { a.steps = steps }
+}
+
+/// How many device pixels one pixel of the village takes. It is a whole number, so that the picture stays sharp.
+priv fn App.zoom(a: App) -> i32 {
+    let (w, h) = (a.size.width * a.density, a.size.height * a.density)
+    let free = w - (if is_wide(a.size) { LEFT_PANELS * a.density } else { 0.0 })
+    let fit = std.f64.min(free / HOME_SIZE.0, h / HOME_SIZE.1).to_i32()
+    // The land has to fill the window.
+    let least = std.f64.ceil(std.f64.max(w / pixel.LAND_W.to_f64(), h / pixel.LAND_H.to_f64())).to_i32()
+    std.num.clamp<i32>(fit + a.steps, std.num.max<i32>(1, least), std.num.max<i32>(fit, least) * 2 + 2)
+}
+
+/// The width of the panels beside the village, in CSS pixels.
+priv const LEFT_PANELS: f64 = 345.0
+priv const RIGHT_PANEL: f64 = 380.0
+
+/// The point of the village in the left top corner of the window.
+priv fn App.corner(a: App) -> (i32, i32) {
+    let scale = a.density / a.zoom().to_f64()
+    (std.f64.floor(a.eye.x - a.middle * scale).to_i32(), std.f64.floor(a.eye.y - a.level() * scale).to_i32())
+}
+
+/// Where the eye is from the top of the window. On a narrow window, the details cover the lower part.
+priv fn App.level(a: App) -> f64 { a.size.height * (if a.selected.is_some() && !is_wide(a.size) { 0.27 } else { 0.5 }) }
+
+priv fn App.village_point(a: App, x: f64, y: f64) -> pixel.Point {
+    let (left, top) = a.corner()
+    let scale = a.density / a.zoom().to_f64()
+    pixel.Point { x: left.to_f64() + x * scale, y: top.to_f64() + y * scale }
+}
+
+/// Moves the view to the selected crate, or back to the middle of the village.
+priv fn App.move_view(mut a: App, delta: f64) {
+    let wide = is_wide(a.size)
+    let left = if wide { LEFT_PANELS } else { 0.0 }
+    let right = if wide && a.selected.is_some() { RIGHT_PANEL } else { 0.0 }
+    let middle = (left + a.size.width - right) / 2.0
+    a.middle = if a.first { middle } else { damp(a.middle, middle, 9.0, delta) }
+    if !a.roaming {
+        let to = HOME
+        let chosen = if a.selected is .Some(id) { a.village.position_of(id) } else { Option<pixel.Point>.None }
+        if chosen is .Some(at) {
+            to = pixel.Point { x: std.num.clamp<f64>(a.eye.x, at.x - LEASH, at.x + LEASH), y: std.num.clamp<f64>(a.eye.y, at.y - LEASH, at.y + LEASH) }
+        }
+        a.eye = pixel.Point { x: damp(a.eye.x, to.x, 7.0, delta), y: damp(a.eye.y, to.y, 7.0, delta) }
+    }
+    // Keep the land under the whole window.
+    let scale = a.density / a.zoom().to_f64()
+    let (x0, y0) = (-pixel.LAND_X.to_f64() + a.middle * scale, -pixel.LAND_Y.to_f64() + a.level() * scale)
+    let (x1, y1) = (x0 + pixel.LAND_W.to_f64() - a.size.width * scale, y0 + pixel.LAND_H.to_f64() - a.size.height * scale)
+    a.eye = pixel.Point { x: std.f64.max(x0, std.f64.min(a.eye.x, x1)), y: std.f64.max(y0, std.f64.min(a.eye.y, y1)) }
+}
+
+/// Goes from `from` to `to`, faster at first, and stops there.
+priv fn damp(from: f64, to: f64, speed: f64, delta: f64) -> f64 {
+    if std.f64.abs(to - from) < 0.3 { to } else { from + (to - from) * (1.0 - std.f64.exp(-speed * delta)) }
+}
+
+priv fn App.receive(mut a: App, text: str) needs { Page } {
+    let state = std.json.decode<model.State>(text) catch {
+        e => {
+            Page.warn("The server sent a state that the page cannot read: $e")
+            return
+        }
+    }
+    a.connection(if state.mode == model.Mode.Demo { "demo" } else { "live" })
+    a.state = .Some(state)
+    a.stale = true
+}
+
+priv fn App.connection(mut a: App, state: str) needs { Page } {
+    a.nodes.connection.attr("data-state", state)
+    a.nodes.connection.fill(match state {
+        "live" => "Live from your agents"
+        "demo" => "Demo fleet"
+        "offline" => "Reconnecting"
+        _ => "Connecting"
+    })
+}
+
+priv fn App.resize(mut a: App, size: Size, density: f64) needs { Page } {
+    let before = a.size
+    a.size = size
+    a.density = std.num.clamp<f64>(density, 0.5, 4.0)
+    if before.width == 1.0 || is_wide(before) != is_wide(size) { a.collapse(!is_wide(size)) }
+}
+
+/// Whether the panels fit beside the village. The stylesheet has the same limit.
+priv fn is_wide(s: Size) -> bool { s.width > 900.0 }
+
+priv fn App.collapse(mut a: App, on: bool) needs { Page } {
+    a.collapsed = on
+    a.nodes.stack.attr("class", if on { "hud left-stack collapsed" } else { "hud left-stack" })
+    a.nodes.toggle.attr("aria-expanded", if on { "false" } else { "true" })
+}
+
+priv fn App.click(mut a: App, data: str) needs { Page } {
+    let c = std.json.decode<Click>(data) ?? return
+    if c.close.is_some() { a.select(.None) }
+    if c.toggle.is_some() { a.collapse(!a.collapsed) }
+    if c.id is .Some(id) { a.select(if a.selected == .Some(id.clone()) { .None } else { .Some(id.clone()) }) }
+    if c.select is .Some(id) { a.select(.Some(id.clone())) }
+    if c.worktree is .Some(path) {
+        a.filter = if a.town.filter == .Some(path.clone()) { .None } else { .Some(path.clone()) }
+        a.stale = true
+    }
+    if c.project is .Some(id) { let _ = a.travel_to(id) }
+    if c.pane is .Some(pane) {
+        if a.busy_pane.is_some() { return }
+        a.busy_pane = .Some(pane.clone())
+        a.dirty = true
+        Page.post("/api/focus-pane", std.json.encode(PaneRequest { block_id: pane.clone() }), "posted")
+    }
+}
+
+/// Sends the form of the selected agent. `text` holds its fields, as a list of names and values.
+priv fn App.submit(mut a: App, text: str) needs { Page } {
+    if a.sending.is_some() { return }
+    if a.demo {
+        a.tell("This is the demo, so nothing was sent.")
+        return
+    }
+    let fields = std.json.decode<Vec<(str, str)>>(text) ?? return
+    let id = a.selected.clone() ?? return
+    let i = (a.town.people.find_index { p => p.member.id == id }) ?? return
+    let m = a.town.people[i].member
+    let .Some(rex) = m.rex else { return }
+    let message = Message { block_id: rex.block_id.clone() }
+    let asks: Option<str> = .None
+    if m.ask is .Some(ask) {
+        message.ask = ask.id.clone()
+        message.answers = answers_of(ask, fields)
+        asks = .Some(ask.id.clone())
+        if (message.answers.all { x => x.picks.is_empty() && x.text.is_empty() }) {
+            a.tell("Choose an answer first.")
+            return
+        }
+    } else {
+        message.text = value_of(fields, "reply")
+        if message.text.trim().is_empty() {
+            a.tell("Write a message first.")
+            return
+        }
+    }
+    a.sending = .Some(Sending { title: m.title(), ask: asks.clone() })
+    a.nodes.answer.attr("data-busy", "")
+    Page.post(if asks.is_some() { "/api/answer" } else { "/api/reply" }, std.json.encode(message), "sent")
+}
+
+priv fn value_of(fields: Vec<(str, str)>, name: str) -> str {
+    for (key, value) in fields { if key == name { return value.clone() } }
+    ""
+}
+
+/// The answers in the fields of the form: `q0` has the chosen options, and `q0-text` what the user wrote.
+pub fn answers_of(ask: model.Ask, fields: Vec<(str, str)>) -> Vec<model.Answer> {
+    let out: Vec<model.Answer> = []
+    for i in 0..ask.questions.len() {
+        let answer = model.Answer {}
+        let writes = ask.questions[i].kind is .Text | .Card
+        for (key, value) in fields {
+            if key != "q$i" { continue }
+            if value == "other" { writes = true } else { answer.picks.push(std.num.parse_u64(value) ?? continue) }
+        }
+        if writes { answer.text = value_of(fields, "q$i-text").trim().clone() }
+        out.push(move answer)
+    }
+    out
+}
+
+/// Tells whether the agent got the message.
+priv fn App.message_sent(mut a: App, text: str) needs { Page } {
+    let sending = a.sending.take() ?? return
+    a.nodes.answer.remove_attr("data-busy")
+    a.dirty = true
+    let error: Option<str> = try {
+        let answer = std.json.decode<PaneAnswer>(text)?
+        if answer.ok { .None } else { .Some(answer.error ?? "Rex could not send this.") }
+    } catch {
+        std.json.Bad { .. } => .Some("The village server does not answer. Is it still running?")
+    }
+    if error is .Some(message) {
+        a.tell(message)
+        return
+    }
+    // The form of a failed message stays as it is, so that no text is lost.
+    a.round += 1
+    a.answered = sending.ask
+    a.tell("Sent to ${sending.title}.")
+}
+
+/// Shows a message for some seconds.
+priv fn App.tell(mut a: App, message: str) needs { Page } {
+    a.nodes.toast.fill(esc(message))
+    a.nodes.toast.show(true)
+    a.toast_until = a.now + 6000.0
+}
+
+/// Tells how the request to Rex ended. The answer is empty when the server did not give one.
+priv fn App.pane_answered(mut a: App, text: str) needs { Page } {
+    a.busy_pane = .None
+    a.dirty = true
+    let message = try {
+        let answer = std.json.decode<PaneAnswer>(text)?
+        if answer.ok { answer.hint ?? "Rex now shows this pane." } else { answer.error ?? "Rex could not show this pane." }
+    } catch {
+        std.json.Bad { .. } => "The village server does not answer. Is it still running?"
+    }
+    a.tell(message)
+}
+
+priv fn App.select(mut a: App, move id: Option<str>) {
+    if id.is_some() { a.roaming = false }
+    a.selected = move id
+    a.dirty = true
+}
+
+priv fn App.hover(mut a: App, x: f64, y: f64) needs { Page } {
+    a.hovered = a.village.pick(a.village_point(x, y))
+    let pointing = a.hovered.is_some()
+    if pointing == a.pointing { return }
+    a.pointing = pointing
+    a.nodes.scene.attr("style", if pointing { "cursor: pointer" } else { "" })
+}
+
+/// Starts a trip to the village of another project, when it exists.
+priv fn App.travel_to(mut a: App, project: str) -> bool {
+    if !(a.trip is .None) || a.focus == .Some(project.clone()) { return false }
+    let known = if a.state is .Some(s) { (s.projects.find_index { p => p.id == project }).is_some() } else { false }
+    if !known { return false }
+    a.select(.None)
+    a.trip = .Closing { project: project.clone(), since: a.now }
+    true
+}
+
+/// How far the curtain is closed now, from `0` to `1`.
+priv fn App.curtain(a: App) -> f64 {
+    match a.trip {
+        .None => 0.0
+        .Closing { since, .. } => (a.now - since) / CURTAIN_MS
+        .Opening { since } => 1.0 - (a.now - since) / CURTAIN_MS
+    }
+}
+
+priv fn App.update_trip(mut a: App) needs { Page } {
+    match std.mem.replace(mut a.trip, .None) {
+        .None => ()
+        .Closing { project, since } => if a.now - since < CURTAIN_MS {
+            a.trip = .Closing { project, since }
+        } else {
+            a.arrive(project)
+            a.eye = HOME
+            a.roaming = false
+            a.trip = .Opening { since: a.now }
+        }
+        .Opening { since } => if a.now - since < CURTAIN_MS { a.trip = .Opening { since } }
+    }
+}
+
+/// Shows the village of `project`, and remembers it for the next visit.
+priv fn App.arrive(mut a: App, project: str) needs { Page } {
+    a.focus = .Some(project.clone())
+    a.focus_name = .None
+    if a.state is .Some(s) {
+        for p in s.projects {
+            if p.id == project { a.focus_name = .Some(p.name.clone()) }
+        }
+    }
+    if a.focus_name is .Some(name) {
+        Page.store(if a.demo { "cratebury:demo-project" } else { "cratebury:project" }, name)
+        Page.set_param("project", name)
+    }
+    a.filter = .None
+    a.village.clear()
+    a.talk = ""
+    a.refresh(true)
+}
+
+/// The title of the selected crate when it is not in the new state anymore.
+pub fn title_of_left(t: Town, s: model.State, selected: Option<str>) -> Option<str> {
+    let id = selected.clone()?
+    if (s.agents.find_index { m => m.id == id }).is_some() { return .None }
+    let i = (t.people.find_index { p => p.member.id == id })?
+    .Some(t.people[i].member.title())
+}
+
+/// Shows the newest state in the village.
+priv fn App.refresh(mut a: App, at_once: bool) needs { Page } {
+    let .Some(s) = a.state else { return }
+    a.focus = choose_focus(s, a.focus, a.focus_name)
+    // No project has an empty ID, so nobody is in this village without one.
+    a.colors.update(s.agents)
+    let left = title_of_left(a.town, s, a.selected)
+    a.town = Town.of(s, a.colors, a.focus ?? "", a.filter)
+    a.filter = a.town.filter.clone()
+    a.stale = false
+    a.dirty = true
+    a.village.sync([pixel.Actor { member: p.member.clone(), livery: p.livery, flag: p.flag, hidden: p.hidden } for p in a.town.people], at_once)
+    for p in mut a.town.people { p.absorbed = a.village.is_absorbed(p.member.id) }
+    let gone = if a.selected is .Some(id) { !a.town.has(id) } else { false }
+    if gone { a.select(.None) }
+    if left is .Some(title) { a.tell("$title is gone. Its session was closed.") }
+}
+
+/// Does what the desktop program asked for, as soon as the village can.
+priv fn App.grant_wish(mut a: App) {
+    if a.first || !(a.trip is .None) { return }
+    match std.mem.replace(mut a.wish, .None) {
+        .None => ()
+        .Some(.Project { id }) => { let _ = a.travel_to(id) }
+        .Some(.Agent { id }) => {
+            let project = a.project_of(id) ?? return
+            if a.focus == .Some(project.clone()) {
+                a.filter = .None
+                a.stale = true
+                a.select(.Some(id))
+            } else if a.travel_to(project) {
+                // The crate is there after the trip.
+                a.wish = .Some(.Agent { id })
+            }
+        }
+    }
+}
+
+priv fn App.project_of(a: App, member: str) -> Option<str> {
+    let .Some(s) = a.state else { return .None }
+    for m in s.agents {
+        if m.id == member { return .Some(m.project_id.clone()) }
+    }
+    .None
+}
+
+priv fn App.update_panels(mut a: App, wall_ms: i64) needs { Page } {
+    a.dirty = false
+    let .Some(s) = a.state else { return }
+    a.nodes.empty.show(s.agents.is_empty() && s.mode == model.Mode.Live)
+    a.nodes.name.fill_or_hide(esc(a.town.name ?? ""))
+    a.nodes.others.fill_or_hide(others_html(a.town))
+    a.nodes.counts.fill(counts_html(a.town))
+    a.nodes.worktrees.fill_or_hide(worktrees_html(a.town))
+    a.nodes.toggle.fill("Agents · ${visible_count(a.town)}")
+    a.nodes.roster.fill(roster_html(a.town, a.selected, wall_ms))
+    let head = if a.selected is .Some(id) { details_head_html(a.town, id) } else { Option<str>.None }
+    a.nodes.details.show(head.is_some())
+    let .Some(html) = head else { return }
+    let id = a.selected.clone() ?? ""
+    a.nodes.head.fill(html)
+    a.nodes.body.fill(details_body_html(a.town, id, wall_ms, a.busy_pane))
+    let form = ""
+    for p in a.town.people {
+        if p.member.id != id { continue }
+        let done = if p.member.ask is .Some(ask) { a.answered == .Some(ask.id.clone()) } else { false }
+        if !done { form = answer_html(p, a.round) }
+    }
+    a.nodes.answer.fill_or_hide(form)
+}
+
+priv fn App.label(a: App, move key: str, class: str, move html: str, at: pixel.Point) -> Label {
+    let (left, top) = a.corner()
+    let scale = a.zoom().to_f64() / a.density
+    Label { key: move key, class: class.clone(), html: move html, x: ((at.x - left.to_f64()) * scale).to_f32(), y: ((at.y - top.to_f64()) * scale).to_f32() }
+}
+
+/// The signs of the places, and the names of the crates that matter now.
+priv fn App.labels(a: App) -> Vec<Label> {
+    let asking = a.village.asking()
+    let out: Vec<Label> = []
+    for s in a.signs {
+        let urgent = s.place == model.Place.Board && !asking.is_empty()
+        out.push(a.label("place:${s.name}", if urgent { "place-label urgent" } else { "place-label" }, s.name.clone(), s.at))
+    }
+    let named: Vec<str> = []
+    if a.selected is .Some(id) { named.push(id.clone()) }
+    if a.hovered is .Some(id) {
+        if !named.contains(id) { named.push(id.clone()) }
+    }
+    for id in named {
+        let at = a.village.name_point(id) ?? continue
+        let i = (a.town.people.find_index { p => p.member.id == id }) ?? continue
+        out.push(a.label("member:$id", "agent-label", nameplate_html(a.town.people[i]), at))
+    }
+    out
+}
+
+/// The text box tells what the selected crate does, or else the most important news of the village.
+priv fn App.update_talk(mut a: App, wall_ms: i64) needs { Page } {
+    let fresh = if a.selected.is_some() { true } else { a.talk.is_empty() || a.now - a.talk_since > TALK_MS }
+    if fresh {
+        let text = talk_text(a.town, a.selected, wall_ms)
+        if text != a.talk {
+            a.talk = move text
+            a.talk_since = a.now
+        }
+    }
+    a.nodes.talk.show(!a.talk.is_empty())
+    let end = std.num.min<u64>(a.talk.len(), ((a.now - a.talk_since) / 1000.0 * TYPE_SPEED).to_u64())
+    while !a.talk.is_char_boundary(end) { end += 1 }
+    a.nodes.talk.fill("<p>${esc(a.talk[..end])}</p>")
+}
+
+pub fn App.draw(mut a: App, now_ms: f64, wall_ms: i64, offset_min: f64) needs { Page } {
+    let delta = std.num.clamp<f64>((now_ms - a.now) / 1000.0, 0.0, 0.05)
+    a.now = now_ms
+    if a.stale && !(a.trip is .Closing { .. }) {
+        a.move_view(0.0)
+        a.refresh(a.first)
+        a.first = false
+    }
+    a.grant_wish()
+    a.update_trip()
+    a.village.update(delta * a.time_scale)
+    a.move_view(delta)
+    if a.village.take_changed() { a.stale = true }
+
+    if now_ms - a.painted >= PAINT_MS {
+        a.painted = now_ms
+        a.paint(a.hour ?? local_hour(wall_ms, offset_min))
+        a.update_talk(wall_ms)
+    }
+    if now_ms - a.last_tick > 5000.0 {
+        a.last_tick = now_ms
+        a.dirty = true
+    }
+    if a.dirty { a.update_panels(wall_ms) }
+    if a.now > a.toast_until { a.nodes.toast.show(false) }
+}
+
+priv fn App.paint(mut a: App, hour: f64) needs { Page } {
+    let zoom = a.zoom()
+    let w = std.f64.ceil(a.size.width * a.density / zoom.to_f64()).to_i32()
+    let h = std.f64.ceil(a.size.height * a.density / zoom.to_f64()).to_i32()
+    if a.picture.w != w || a.picture.h != h { a.picture = pixel.Picture.new(w, h) }
+    let (left, top) = a.corner()
+    a.village.paint(mut a.picture, left, top, hour, a.selected)
+    let curtain = a.curtain()
+    if curtain > 0.0 { a.picture.curtain(curtain) }
+    Page.show(a.picture.px, w.to_u32(), h.to_u32(), zoom.to_u32())
+    a.tags.update(if curtain > 0.0 { [] } else { a.labels() })
+}
+
+priv fn local_hour(wall_ms: i64, offset_min: f64) -> f64 {
+    let minutes = wall_ms.to_f64() / 60_000.0 + offset_min
+    (minutes - std.f64.floor(minutes / 1440.0) * 1440.0) / 60.0
+}
+
+/// The name of a crate, next to the color of its session.
+priv fn nameplate_html(p: Person) -> str {
+    "<span class=\"nameplate\"><i style=\"background:${hex(p.livery.body)}\"></i>${esc(p.member.title())}</span>"
+}
+
+/// One sentence about the selected crate, or about the one that matters most.
+pub fn talk_text(t: Town, selected: Option<str>, now_ms: i64) -> str {
+    if selected is .Some(id) {
+        if (t.people.find_index { p => p.member.id == id }) is .Some(i) { return sentence(t.people[i].member, now_ms) }
+    }
+    let best: Option<u64> = .None
+    for i in 0..t.people.len() {
+        if !t.people[i].shows() { continue }
+        if best is .Some(b) {
+            if news_rank(t.people[i].member) <= news_rank(t.people[b].member) { continue }
+        }
+        best = .Some(i)
+    }
+    if best is .Some(i) { sentence(t.people[i].member, now_ms) } else { "" }
+}
+
+/// Questions first, then the newest step of a working agent.
+priv fn news_rank(m: model.Member) -> (u64, i64) {
+    match m.status {
+        .Asking => (2, m.updated_at ?? 0)
+        .Running => (1, if m.current is .Some(step) { step.at ?? 0 } else { 0 })
+        _ => (0, m.updated_at ?? 0)
+    }
+}
+
+priv fn sentence(m: model.Member, now_ms: i64) -> str {
+    let title = m.title()
+    match m.status {
+        .Asking => "$title has a question for you!"
+        .Running => "$title: ${m.bubble(now_ms).text}"
+        .Pending => "$title is resting."
+        .Succeeded => if is_mayor(m) { "$title is done. Your turn!" } else { "$title is done." }
+        .Failed => "$title stopped."
+    }
+}

@@ -1,0 +1,201 @@
+/// A fleet that plays by itself, to show the village without real agents.
+namespace fleet
+
+priv const DEMO_MINUTE: i64 = 60_000
+/// How long a mayor stays with one step.
+priv const MAYOR_STEP_MS: i64 = 9000
+/// How long an agent that is done stays before a new one takes its work.
+priv const DEMO_REST_MS: i64 = 14_000
+
+priv struct Actor {
+    cast: DemoAgent,
+    base_id: str,
+    /// How many agents did this work before.
+    generation: u64 = 0,
+    member: model.Member,
+    /// The next act, and when something happens again.
+    cursor: u64 = 0,
+    next_at: i64 = 0,
+    /// Whether it did all its acts at least once.
+    looped: bool = false,
+    /// Whether nothing ever happens to it.
+    still: bool = false,
+}
+
+pub struct Demo { started_at: i64, random: std.rand.Rng, mayors: Vec<DemoMayor>, projects: Vec<DemoProject>, actors: Vec<Actor> }
+
+/// Starts the demo at `now`, in milliseconds since the Unix epoch.
+pub fn Demo.new(now: i64) -> Demo {
+    let projects = demo_projects()
+    let mayors = demo_mayors()
+    let actors: Vec<Actor> = []
+    for cast in move demo_agents() {
+        let index = actors.len()
+        let later = index.to_i64()
+        let member = demo_member(cast, mayors, projects, "demo$index", now - (later + 1) * 95_000)
+        let cursor = index % cast.acts.len()
+        actors.push(Actor { cast, base_id: "demo$index", member, cursor, next_at: now + 2500 + later * 900 })
+    }
+    let sleeper = demo_still(demo_sleeper(), mayors, projects, "demo-asleep", now - 40 * DEMO_MINUTE, now - 9 * DEMO_MINUTE)
+    sleeper.member.status = .Pending
+    actors.push(move sleeper)
+    let asker = demo_still(demo_asker(), mayors, projects, "demo-asking", now - 25 * DEMO_MINUTE, now - 4 * DEMO_MINUTE)
+    asker.member.status = .Asking
+    asker.member.finished_at = .Some(now - 3 * DEMO_MINUTE)
+    asker.member.handback = .Some(DEMO_QUESTION)
+    actors.push(move asker)
+    Demo { started_at: now, random: std.rand.seeded(now.to_u64()), mayors, projects, actors }
+}
+
+priv fn demo_still(move cast: DemoAgent, mayors: Vec<DemoMayor>, projects: Vec<DemoProject>, id: str, started_at: i64, acted_at: i64) -> Actor {
+    let member = demo_member(cast, mayors, projects, id, started_at)
+    add_step(mut member, cast.acts[0], acted_at)
+    Actor { cast, base_id: id.clone(), member, still: true }
+}
+
+priv fn demo_member(cast: DemoAgent, mayors: Vec<DemoMayor>, projects: Vec<DemoProject>, id: str, started_at: i64) -> model.Member {
+    let parent_name: Option<str> = .None
+    for mayor in mayors {
+        if mayor.id == cast.parent { parent_name = .Some(mayor.name.clone()) }
+    }
+    placed(model.Member {
+        id: id.clone()
+        harness: cast.harness
+        kind: .Agent
+        agent_type: cast.agent_type.clone()
+        description: cast.description.clone()
+        status: .Running
+        thinking: true
+        model: .Some(cast.model.clone())
+        effort: .Some(cast.effort.clone())
+        started_at: .Some(started_at)
+        updated_at: .Some(started_at)
+        parent_id: .Some(cast.parent.clone())
+        parent_name
+    }, projects, cast.project, cast.branch)
+}
+
+/// Puts a member in the worktree of `branch`.
+priv fn placed(move member: model.Member, projects: Vec<DemoProject>, name: str, branch: str) -> model.Member {
+    member.branch = .Some(branch.clone())
+    for project in projects {
+        if project.name != name { continue }
+        member.project_id = project.id.clone()
+        member.project_name = project.name.clone()
+        for tree in project.trees {
+            if tree.branch == branch { member.worktree = .Some(tree.path.clone()) }
+        }
+        member.is_main_worktree = branch == "main"
+    }
+    member
+}
+
+priv fn step_of(act: Act, at: i64) -> model.Step {
+    model.Step { tool: act.tool.clone(), kind: classify(act.tool, act.command), detail: act.detail.clone(), at: .Some(at) }
+}
+
+priv fn add_step(mut member: model.Member, act: Act, at: i64) {
+    let step = step_of(act, at)
+    member.current = .Some(step.clone())
+    let older = std.mem.replace(mut member.recent, [move step])
+    older.truncate(RECENT_LIMIT - 1)
+    member.recent.append_move(move older)
+    member.updated_at = .Some(at)
+    member.thinking = false
+}
+
+/// The fleet at `now`. Each call moves it on.
+pub fn Demo.read(mut d: Demo, now: i64) -> model.State {
+    for i in 0..d.actors.len() {
+        if d.actors[i].still { continue }
+        if d.actors[i].member.status == model.Status.Succeeded {
+            if now > (d.actors[i].member.finished_at ?? now) + DEMO_REST_MS { d.replace_actor(i, now) }
+        } else if now >= d.actors[i].next_at {
+            let wait = d.actors[i].act(now)
+            d.actors[i].next_at = now + d.random.range_i64(wait.0, wait.1)
+        }
+    }
+    let agents: Vec<model.Member> = []
+    for mayor in d.mayors { agents.push(d.mayor_member(mayor, now)) }
+    for actor in d.actors {
+        let member = actor.member.clone()
+        member.spawned_by = d.spawner_of(actor.cast)
+        agents.push(move member)
+    }
+    let projects: Vec<model.Project> = []
+    for project in d.projects {
+        let worktrees: Vec<model.Worktree> = []
+        for tree in project.trees {
+            worktrees.push(model.Worktree { path: tree.path.clone(), branch: .Some(tree.branch.clone()), main: tree.branch == "main" })
+        }
+        projects.push(model.Project { id: project.id.clone(), name: project.name.clone(), worktrees })
+    }
+    model.State { mode: .Demo, projects, agents }
+}
+
+/// A new agent takes over the work, with a new ID so that it is a new crate.
+priv fn Demo.replace_actor(mut d: Demo, i: u64, now: i64) {
+    d.actors[i].generation += 1
+    let id = "${d.actors[i].base_id}-${d.actors[i].generation}"
+    let member = demo_member(d.actors[i].cast, d.mayors, d.projects, id, now)
+    d.actors[i].member = move member
+    d.actors[i].cursor = 0
+    d.actors[i].looped = false
+    d.actors[i].next_at = now + 2000
+}
+
+/// Starts the next act, or thinks between two acts. Returns the shortest and longest time until the next change.
+priv fn Actor.act(mut a: Actor, now: i64) -> (i64, i64) {
+    if a.member.thinking {
+        add_step(mut a.member, a.cast.acts[a.cursor], now)
+        a.cursor = (a.cursor + 1) % a.cast.acts.len()
+        if a.cursor == 0 { a.looped = true }
+        return (6000, 13_000)
+    }
+    if a.looped && a.cursor == 0 {
+        a.member.status = .Succeeded
+        a.member.finished_at = .Some(now)
+        a.member.handback = .Some("Done. The tests and lint pass.")
+    } else {
+        a.member.thinking = true
+    }
+    (1500, 3500)
+}
+
+priv fn Demo.spawner_of(d: Demo, cast: DemoAgent) -> Option<str> {
+    if cast.spawner.is_empty() { return .None }
+    for actor in d.actors {
+        if actor.cast.agent_type == cast.spawner && actor.cast.project == cast.project && actor.member.status == model.Status.Running {
+            return .Some(actor.member.id.clone())
+        }
+    }
+    .None
+}
+
+priv fn Demo.mayor_member(d: Demo, mayor: DemoMayor, now: i64) -> model.Member {
+    let turn = (now / MAYOR_STEP_MS).to_u64()
+    let recent: Vec<model.Step> = []
+    let count = mayor.acts.len()
+    for back in 0..count {
+        recent.push(step_of(mayor.acts[(turn + count - back) % count], now - back.to_i64() * MAYOR_STEP_MS))
+    }
+    placed(model.Member {
+        id: mayor.id.clone()
+        harness: mayor.harness
+        kind: .Mayor
+        agent_type: "mayor"
+        name: mayor.name.clone()
+        description: mayor.description.clone()
+        status: mayor.status
+        ask: if mayor.status == model.Status.Asking { .Some(demo_ask()) } else { .None }
+        handback: if mayor.status == model.Status.Succeeded { .Some(DEMO_MESSAGE) } else { .None }
+        activity: mayor.says[turn % mayor.says.len()].clone()
+        current: recent.get_cloned(0)
+        recent
+        model: .Some(mayor.model.clone())
+        effort: .Some(mayor.effort.clone())
+        started_at: .Some(d.started_at - 50 * DEMO_MINUTE)
+        updated_at: .Some(now)
+        rex: .Some(model.RexLink { session_id: "demo", session_label: .Some(mayor.name.clone()), block_id: "block:00000000-0000-0000-0000-000000000000" })
+    }, d.projects, mayor.project, mayor.branch)
+}

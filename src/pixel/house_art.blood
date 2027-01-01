@@ -1,0 +1,193 @@
+/// The pictures of the houses, trees and other things that stand in the village.
+namespace pixel
+
+priv const BLUE: [u32; 3] = [0x8dbdf7, 0x4d80d8, 0x2d4f9c]
+priv const RED: [u32; 3] = [0xff9a78, 0xe2553c, 0x9c2f2a]
+priv const GREEN: [u32; 3] = [0x93d777, 0x4ea34f, 0x2b6c42]
+priv const YELLOW: [u32; 3] = [0xffe27a, 0xf0b431, 0xb0761c]
+priv const WOOD: [u32; 3] = [0xdba968, 0xb07a45, 0x75502c]
+priv const STEEL: u32 = 0x51656a
+priv const WALL: u32 = 0xf8ecc8
+
+/// The size of a house, and where its two windows are.
+priv const HOUSE_W: i32 = 64
+fn windows() -> [(i32, i32); 2] { [(11, 41), (45, 41)] }
+
+priv fn house(roof: [u32; 3], sign: [str], chimney: bool) -> Picture {
+    let p = Picture.new(HOUSE_W, 56)
+    if chimney {
+        p.rect(42, 0, 9, 16, model.INK)
+        p.rect(43, 1, 7, 14, 0xb9a89a)
+        p.rect(43, 1, 3, 14, 0xddd0c2)
+        p.rect(41, 0, 11, 3, model.INK)
+    }
+    p.rect(3, 32, 58, 24, model.INK)
+    p.rect(4, 32, 56, 23, WALL)
+    p.rect(4, 32, 56, 4, 0xc9a877)
+    for y in [40i32, 46, 52] { p.rect(4, y, 56, 1, 0xe3cc9c) }
+    p.rect(4, 52, 56, 3, 0xa59686)
+    for y in 0..26i32 {
+        let inset = std.num.max<i32>(0, 6 - y / 2)
+        p.rect(inset, 8 + y, HOUSE_W - inset * 2, 1, model.INK)
+        if y == 0 || y == 25 { continue }
+        let (row, line) = ((y - 1) % 6, (y - 1) / 6)
+        p.rect(inset + 1, 8 + y, HOUSE_W - inset * 2 - 2, 1, roof[if row == 0 { 0 } else if row == 5 { 2 } else { 1 }])
+        if row == 0 || row == 5 { continue }
+        let x = inset + 2 + line % 2 * 4
+        while x < HOUSE_W - inset - 2 {
+            p.dot(x, 8 + y, roof[2])
+            x += 8
+        }
+    }
+    p.rect(25, 37, 14, 18, model.INK)
+    p.rect(26, 38, 12, 17, 0xa06a3c)
+    p.rect(26, 38, 12, 2, 0xc98f55)
+    p.rect(31, 38, 1, 17, WOOD[2])
+    p.rect(35, 46, 2, 2, model.STRAW)
+    for x in [9i32, 43] {
+        p.rect(x, 39, 12, 11, model.INK)
+        p.rect(x + 1, 40, 10, 9, 0xf8f8f0)
+        p.rect(x + 2, 41, 8, 7, 0x78b8e8)
+        p.rect(x + 2, 41, 8, 2, 0xc8e8f8)
+        p.rect(x + 5, 41, 2, 7, 0xf8f8f0)
+    }
+    p.rect(23, 25, 18, 13, model.INK)
+    p.rect(24, 26, 16, 11, WALL)
+    p.draw(from_rows(sign, model.PLAIN), 27, 27)
+    p
+}
+
+priv const BOOK: [str; 9] = ["..........", "kkkk..kkkk", "kiikkkkiik", "kiiikkiiik", "kiiikkiiik", "kiiikkiiik", "kiiikkiiik", "kkkkkkkkkk", ".........."]
+priv const HAMMER: [str; 9] = ["..........", ".kkkkkk...", ".kkkkkkk..", ".kkkkkk...", "...WW.....", "...WW.....", "...WW.....", "...WW.....", ".........."]
+priv const LETTER: [str; 9] = ["..........", "kkkkkkkkkk", "kkiiiiiikk", "kikiiiikik", "kiikkkkiik", "kiiiiiiiik", "kiiiiiiiik", "kkkkkkkkkk", ".........."]
+priv const MOON: [str; 9] = ["...kkkk...", "..kkk.....", ".kkk......", ".kkk......", ".kkk......", ".kkkk.....", "..kkkk.kk.", "...kkkkk..", ".........."]
+priv const GEAR: [str; 9] = ["....kk....", ".k.kkkk.k.", "..kkkkkk..", ".kkk..kkk.", "kkk....kkk", ".kkk..kkk.", "..kkkkkk..", ".k.kkkk.k.", "....kk...."]
+
+fn library() -> Picture { house(BLUE, BOOK, true) }
+fn workshop() -> Picture { house(RED, HAMMER, true) }
+fn post_office() -> Picture { house(YELLOW, LETTER, false) }
+fn mill() -> Picture { house(WOOD, GEAR, false) }
+fn inn() -> Picture { house(GREEN, MOON, true) }
+
+fn greenhouse() -> Picture {
+    let p = Picture.new(72, 47)
+    p.rect(3, 14, 66, 31, 0xd9f4ea)
+    for y in 0..14i32 {
+        let inset = std.num.max<i32>(0, 22 - y * 2)
+        p.rect(3 + inset, y + 1, 66 - inset * 2, 1, 0xd9f4ea)
+    }
+    for n in 0..7i32 {
+        let x = 8 + n * 9
+        p.rect(x, 32, 6, 8, GREEN[1])
+        p.rect(x + 1, 31, 3, 4, GREEN[0])
+        p.rect(x + 3, 35, 2, 2, if n % 2 == 0 { YELLOW[1] } else { RED[1] })
+    }
+    p.rect(3, 40, 66, 4, WOOD[2])
+    for i in 0..26i32 {
+        p.rect(10 + i, 30 - i, 2, 1, 0xffffff)
+        if i < 15 { p.rect(40 + i, 30 - i, 2, 1, 0xffffff) }
+    }
+    for x in [3i32, 19, 35, 51, 67] { p.rect(x, 14, 2, 30, 0x8fb8b0) }
+    for y in [14i32, 27] { p.rect(3, y, 66, 1, 0x8fb8b0) }
+    outlined(p)
+}
+
+/// A pixel of the millwheel, from its middle.
+priv fn Picture.near(mut p: Picture, x: f64, y: f64, rgb: u32) { p.dot(round(15.0 + x), round(15.0 + y), rgb) }
+
+/// The millwheel after `step` of its `WHEEL_STEPS` positions. One paddle is dark and wet, so that the eye can follow it.
+fn wheel(step: i32) -> Picture {
+    let p = Picture.new(31, 31)
+    for i in 0..210i32 {
+        let (s, c) = std.f64.sin_cos(i.to_f64() * 0.03)
+        for (r, rgb) in [(13.0f64, WOOD[2]), (12.0, WOOD[1]), (7.0, WOOD[2])] { p.near(c * r, s * r, rgb) }
+    }
+    for n in 0..8i32 {
+        let (s, c) = std.f64.sin_cos((n.to_f64() / 8.0 + step.to_f64() / WHEEL_STEPS.to_f64()) * std.f64.TAU)
+        for i in 0..26i32 { p.near(c * i.to_f64() / 2.0, s * i.to_f64() / 2.0, WOOD[1]) }
+        for i in -5..6i32 {
+            let d = i.to_f64() / 2.0
+            for r in [13.0f64, 14.0, 15.0] { p.near(c * r - s * d, s * r + c * d, if n == 0 { WOOD[2] } else { WOOD[0] }) }
+        }
+    }
+    p.rect(13, 13, 5, 5, WOOD[2])
+    outlined(p)
+}
+
+fn round(x: f64) -> i32 { std.f64.floor(x + 0.5).to_i32() }
+
+fn lamp() -> Picture {
+    let p = Picture.new(7, 20)
+    p.rect(3, 7, 1, 13, STEEL)
+    p.rect(1, 1, 5, 6, 0xffe48a)
+    p.rect(0, 0, 7, 1, STEEL)
+    p.rect(2, 19, 3, 1, STEEL)
+    outlined(p)
+}
+
+fn notice_board() -> Picture {
+    let p = Picture.new(26, 20)
+    p.rect(3, 8, 3, 12, WOOD[2])
+    p.rect(20, 8, 3, 12, WOOD[2])
+    p.rect(0, 3, 26, 12, WOOD[0])
+    p.rect(0, 0, 26, 3, RED[1])
+    p.rect(3, 5, 6, 7, 0xffffff)
+    p.rect(10, 6, 6, 7, 0xffeaa0)
+    p.rect(17, 5, 6, 7, 0xffffff)
+    outlined(p)
+}
+
+/// Fills an oval whose rows are centered on `cx`. Its color changes at row `change`.
+priv fn oval(mut p: Picture, cx: i32, top: i32, half_w: f64, rows: i32, change: i32, tones: [u32; 2]) {
+    for y in 0..rows {
+        let half = rows.to_f64() / 2.0
+        let t = (y.to_f64() + 0.5 - half) / half
+        let w = round(std.f64.sqrt(1.0 - t * t) * half_w)
+        p.rect(cx - w, top + y, w * 2, 1, tones[if y < change { 0 } else { 1 }])
+    }
+}
+
+fn fountain() -> Picture {
+    let p = Picture.new(38, 29)
+    oval(mut p, 19, 9, 19.0, 20, 16, [0xb9beba, 0x8a8f96])
+    oval(mut p, 19, 10, 15.0, 14, 4, [0x2f66b4, 0x58a4ec])
+    p.rect(16, 8, 6, 12, 0xd8dad4)
+    p.rect(16, 8, 2, 12, 0xeef0ea)
+    outlined(p)
+}
+
+/// One of the trees: a round one, or a pine.
+fn tree(seed: i32, pine: bool) -> Picture {
+    let tones: [u32; 3] = if pine { [0x5fb868, 0x2f8a58, 0x1b5f49] } else { [0x9ed65c, 0x57a83f, 0x2c7540] }
+    let p = Picture.new(30, 37)
+    p.rect(12, 29, 6, 8, 0x96683a)
+    p.rect(15, 29, 3, 8, 0x6a4526)
+    for y in 0..32i32 {
+        for x in 0..30i32 {
+            let tone: u64 = if pine { pine_tone(x.to_f64(), y.to_f64()) ?? continue } else { leaf_tone(x, y, seed) ?? continue }
+            p.dot(x, y, tones[tone])
+        }
+    }
+    outlined(p)
+}
+
+priv fn pine_tone(x: f64, y: f64) -> Option<u64> {
+    let (end, half, top): (f64, f64, f64) = if y < 12.0 { (12.0, 5.5, 0.0) } else if y < 22.0 { (22.0, 10.0, 6.0) } else { (32.0, 14.0, 14.0) }
+    let reach = 1.0 + (y - top) / (end - top) * half
+    let d = x - 14.5
+    if std.f64.abs(d) > reach { return .None }
+    let edge = y >= end - 3.0
+    .Some(if edge || d > reach * 0.45 { 2 } else if d < -reach * 0.25 { 0 } else { 1 })
+}
+
+priv fn leaf_tone(x: i32, y: i32, seed: i32) -> Option<u64> {
+    let blobs: [(f64, f64, f64); 6] = [(15.0, 9.0, 8.5), (8.0, 16.0, 7.5), (22.0, 16.0, 7.5), (15.0, 20.0, 9.5), (8.0, 23.0, 6.5), (22.0, 23.0, 6.5)]
+    let (fx, fy) = (x.to_f64(), y.to_f64())
+    let inside = false
+    for (bx, by, r) in blobs {
+        if (fx - bx) * (fx - bx) + (fy - by) * (fy - by) <= r * r { inside = true }
+    }
+    if !inside { return .None }
+    let v = (fx - 15.0) * 0.5 + (fy - 15.0) + (hash(x / 2, y / 2, seed) - 0.5) * 11.0
+    .Some(if v < -6.0 { 0 } else if v > 6.0 { 2 } else { 1 })
+}

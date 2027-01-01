@@ -1,0 +1,6 @@
+.DS_Store
+dist/
+.blood/
+target/
+public/village.wasm
+node_modules/

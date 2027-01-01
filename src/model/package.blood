@@ -1,0 +1,5 @@
+/// The village data that the server sends and the page draws. Pure, so it also builds for WebAssembly.
+Package {
+    name: "model"
+    caps: []
+}

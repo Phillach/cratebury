@@ -1,0 +1,80 @@
+/// The newest state of one fleet, and the clients that wait for the next one.
+namespace village
+
+priv struct FeedState {
+    /// The newest state as JSON, and a number that grows with each change.
+    payload: str = "",
+    version: u64 = 0,
+    clients: u64 = 0,
+    closed: bool = false,
+}
+
+/// Shared by one poll loop and the HTTP server. Release it with `release`.
+pub struct Feed { state: std.sync.Mutex<FeedState>, joined: std.sync.Channel<bool> }
+
+pub fn Feed.new() -> Feed {
+    Feed { state: std.sync.Mutex.new(FeedState {}), joined: std.sync.Channel.new(1) }
+}
+
+pub fn Feed.release(move f: Feed) {
+    let Feed { state, joined } = move f
+    let _ = std.sync.Mutex.into_inner(move state)
+    std.sync.Channel.release(move joined)
+}
+
+/// Ends the poll loop.
+pub fn Feed.close(f: Feed) {
+    f.state.with { mut s => s.closed = true }
+    f.joined.close()
+}
+
+pub fn Feed.join(f: Feed) {
+    f.state.with { mut s => s.clients += 1 }
+    // A full channel means that the loop already has a signal to wake up.
+    let _ = f.joined.try_send(true)
+}
+
+pub fn Feed.leave(f: Feed) {
+    f.state.with { mut s => if s.clients > 0 { s.clients -= 1 } }
+}
+
+pub fn Feed.clients(f: Feed) -> u64 { f.state.with { mut s => s.clients } }
+
+/// The newest state when it is not `seen`, with its version.
+pub fn Feed.newer(f: Feed, seen: u64) -> Option<(u64, str)> {
+    f.state.with { mut s =>
+        if s.version == seen { Option<(u64, str)>.None } else { Option.Some((s.version, s.payload.clone())) }
+    }
+}
+
+/// The main session in this Rex pane, as the newest state has it.
+pub fn Feed.session_in(f: Feed, block_id: str) -> Option<model.Member> {
+    let text = f.state.with { mut s => s.payload.clone() }
+    let state: model.State = std.json.decode<model.State>(text) catch { std.json.Bad { .. } => return .None }
+    for m in state.agents {
+        if m.kind == model.Role.Mayor && (if m.rex is .Some(link) { link.block_id == block_id } else { false }) { return .Some(m.clone()) }
+    }
+    .None
+}
+
+/// Stores a new state. Returns whether it changed.
+pub fn Feed.put(f: Feed, state: model.State) -> bool {
+    let payload = std.json.encode(state)
+    f.state.with { mut s =>
+        let changed = s.payload != payload
+        if changed {
+            s.payload = payload.clone()
+            s.version += 1
+        }
+        changed
+    }
+}
+
+/// Waits until the feed has a client. Returns `false` when the feed is closed.
+pub fn Feed.wait(f: Feed) -> bool {
+    loop {
+        if (f.state.with { mut s => s.closed }) { return false }
+        if f.clients() > 0 { return true }
+        let _ = f.joined.recv() catch { std.sync.ChannelClosed { .. } => return false }
+    }
+}

@@ -1,0 +1,239 @@
+/// The HTTP interface: the page, the SSE stream of the fleet, the pane focus, and the answers to agents.
+namespace village
+
+pub const HOST: str = "127.0.0.1"
+priv const ROUTE_FILE: u32 = 1
+priv const ROUTE_EVENTS: u32 = 2
+priv const ROUTE_FOCUS: u32 = 3
+priv const ROUTE_ANSWER: u32 = 4
+priv const ROUTE_REPLY: u32 = 5
+priv const HEARTBEAT_NS: u64 = 15_000_000_000
+priv const MAX_BODY: u64 = 40_000
+/// How much of a state one step writes, below the limit at which the server waits for a slow client.
+priv const PART_BYTES: u64 = 32_768
+
+/// What the request handlers share.
+pub struct Site {
+    pub public: str,
+    pub port: u16,
+    /// Shows the demo fleet to every client.
+    pub demo_only: bool,
+    pub live: Feed,
+    pub demo: Feed,
+}
+
+pub fn Site.release(move s: Site) {
+    let Site { live, demo, .. } = move s
+    live.release()
+    demo.release()
+}
+
+/// One client of `/events`.
+priv struct Stream {
+    demo: bool,
+    /// The version of the last state that was sent.
+    version: u64 = 0,
+    sent_at: u64,
+    /// Bytes that still go out, from `at`.
+    text: str = "retry: 2000\n\n",
+    at: u64 = 0,
+}
+
+/// Answers on the server thread, except for the routes of `WorkerHandler.Village`.
+pub layer Exchange.Village(site: Site): http.Exchange needs { std.sys.Clock, std.sys.Fs } {
+    // The clients of `/events` by request ID.
+    let streams: std.sync.Mutex<std.Map<u64, Stream>> = std.sync.Mutex.new(Map.new<u64, Stream>())
+    defer drop_streams(move streams)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let worker = http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) }
+        b.add_with_plan(http.Method.Get, "/events", ROUTE_EVENTS, http.BodyPlan.Buffer {})?
+        b.add_with_plan(http.Method.Post, "/api/focus-pane", ROUTE_FOCUS, worker)?
+        b.add_with_plan(http.Method.Post, "/api/answer", ROUTE_ANSWER, worker)?
+        b.add_with_plan(http.Method.Post, "/api/reply", ROUTE_REPLY, worker)?
+        b.add_with_plan(http.Method.Get, "/*path", ROUTE_FILE, worker)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if refusal(site, req) is .Some(reply) { return http.Outcome.Reply(move reply) }
+        if meta.route_id != ROUTE_EVENTS { return http.Outcome.Reply(file_reply(site, req)) }
+        let stream = Stream { demo: site.demo_only || asks_demo(req), sent_at: std.sys.Clock.now() }
+        site.feed(stream.demo).join()
+        streams.with { mut open => open.insert(meta.request_id, move stream) }
+        let head = http.ResponseHead.new(200u16)
+        head.headers.set("Content-Type", "text/event-stream") ?? ()
+        head.headers.set("Cache-Control", "no-cache") ?? ()
+        http.Outcome.Pull { head }
+    }
+
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        streams.with { mut open =>
+            let .Some(stream) = open.remove(meta.request_id) else { return http.PullStep.Done }
+            let step = stream.step(site, mut out)
+            open.insert(meta.request_id, move stream)
+            step
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let closed = streams.with { mut open => open.remove(meta.request_id) }
+        if closed is .Some(stream) { site.feed(stream.demo).leave() }
+    }
+}
+
+priv fn drop_streams(move streams: std.sync.Mutex<std.Map<u64, Stream>>) { let _ = std.sync.Mutex.into_inner(move streams) }
+
+pub fn Site.feed(site: Site, demo: bool) -> view Feed from { site } { if demo { site.demo } else { site.live } }
+
+/// Writes the next part for the client, or waits when it has everything.
+priv fn Stream.step(mut s: Stream, site: Site, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Clock } {
+    if s.at == s.text.len() {
+        if site.feed(s.demo).newer(s.version) is .Some(news) {
+            s.version = news.0
+            s.text = "event: fleet\ndata: ${news.1}\n\n"
+        } else if std.sys.Clock.now() - s.sent_at >= HEARTBEAT_NS {
+            s.text = ": ping\n\n"
+        } else {
+            return .Wait
+        }
+        s.at = 0
+    }
+    let end = std.text.floor_char_boundary(s.text, std.num.min(s.at + PART_BYTES, s.text.len()))
+    out.push_str(s.text[s.at..end])
+    s.at = end
+    s.sent_at = std.sys.Clock.now()
+    .More
+}
+
+/// Runs the handlers that read files or wait for Rex.
+pub layer WorkerHandler.Village(site: Site, rex: fleet.Rex): http.WorkerHandler
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if refusal(site, req) is .Some(reply) { return http.Outcome.Reply(move reply) }
+        http.Outcome.Reply(match meta.route_id {
+            ROUTE_FOCUS => focus_reply(site, rex, req)
+            ROUTE_ANSWER | ROUTE_REPLY => message_reply(site, rex, req, meta.route_id == ROUTE_ANSWER)
+            _ => file_reply(site, req)
+        })
+    }
+}
+
+// Requests
+
+/// A web page can point its own domain at 127.0.0.1 (DNS rebinding) to read the private transcripts,
+/// so only the local names are allowed.
+priv fn refusal(site: Site, req: http.Request) -> Option<http.Response> {
+    let host = req.header("Host") ?? ""
+    for name in [HOST, "localhost"] {
+        if host == "$name:${site.port}" || (site.port == 80 && host == name) { return .None }
+    }
+    .Some(http.Response.empty(403u16))
+}
+
+priv fn asks_demo(req: http.Request) -> bool {
+    let query: str = std.bytes.to_str(req.query()) catch { std.Malformed { .. } => return false }
+    for part in query.split("&") {
+        if part == "demo" || part.starts_with("demo=") { return true }
+    }
+    false
+}
+
+/// The decoded path of a request, or nothing when it is malformed.
+priv fn path_of(req: http.Request) -> Option<str> {
+    let raw: str = std.bytes.to_str(req.path()) catch { std.Malformed { .. } => return .None }
+    if raw.starts_with("//") { return .None }
+    let path = ""
+    try { std.url.decode_component(raw, mut path)? } catch { std.Malformed { .. } => return .None }
+    .Some(path)
+}
+
+priv fn file_reply(site: Site, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let .Some(path) = path_of(req) else { return http.Response.text(400u16, "Bad request") }
+    if path.starts_with("/api/") { return http.Response.empty(403u16) }
+    let file = std.path.normalize("${site.public}/${if path == "/" { "index.html" } else { path }}")
+    if !file.starts_with("${site.public}/") { return http.Response.empty(403u16) }
+    let body: Vec<u8> = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => return http.Response.text(404u16, "Not found") }
+    http.Response.bytes(200u16, move body).with_content_type(content_type(file)).with_header("Cache-Control", "no-cache")
+}
+
+priv fn content_type(file: str) -> str {
+    match std.path.extension(file) ?? "" {
+        "html" => "text/html; charset=utf-8"
+        "js" => "text/javascript; charset=utf-8"
+        "css" => "text/css; charset=utf-8"
+        "wasm" => "application/wasm"
+        "svg" => "image/svg+xml"
+        "woff2" => "font/woff2"
+        "ttf" => "font/ttf"
+        "png" => "image/png"
+        "json" => "application/json"
+        _ => "application/octet-stream"
+    }
+}
+
+@derive(std.Json)
+priv struct Focused { ok: bool, switched: bool, hint: Option<str> }
+
+@derive(std.Json)
+priv struct Refused { ok: bool, error: str }
+
+/// Other web pages must not move the windows of the user or write to agents, so the page sends a header that they cannot.
+priv fn is_own(site: Site, req: http.Request) -> bool {
+    let origin = req.header("Origin") ?? ""
+    let own = origin.is_empty() || origin == "http://$HOST:${site.port}" || origin == "http://localhost:${site.port}"
+    own && req.header("X-Cratebury") == Option.Some("1")
+}
+
+priv fn focus_reply(site: Site, rex: fleet.Rex, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Process } {
+    if !is_own(site, req) { return http.Response.empty(403u16) }
+    let .Some(block) = block_id(req.body_bytes()) else { return refused(400u16, "Bad pane ID") }
+    if site.demo_only { return refused(409u16, "The demo fleet has no real panes.") }
+    match rex.focus(block) {
+        .Done { switched, hint } => http.Response.json(200u16, Focused { ok: true, switched, hint })
+        .Failed { error } => refused(409u16, error)
+    }
+}
+
+/// What the page sends to answer a form, or to reply with a message.
+@derive(std.Json)
+priv struct Message {
+    @std.Json(rename: "blockId")
+    block_id: str,
+    /// The ID of the question, which has to be the one that the agent still asks.
+    ask: str = "",
+    answers: Vec<model.Answer> = [],
+    text: str = "",
+}
+
+@derive(std.Json)
+priv struct Sent { ok: bool }
+
+priv fn message_reply(site: Site, rex: fleet.Rex, req: http.Request, answers: bool) -> http.Response needs { std.sys.Clock, std.sys.Process } {
+    if !is_own(site, req) { return http.Response.empty(403u16) }
+    let body: str = std.bytes.to_str(req.body_bytes()) catch { std.Malformed { .. } => return refused(400u16, "Bad message") }
+    let m: Message = std.json.decode<Message>(body) catch { std.json.Bad { .. } => return refused(400u16, "Bad message") }
+    if site.demo_only { return refused(409u16, "This is the demo, so nothing was sent.") }
+    let .Some(member) = site.live.session_in(m.block_id) else { return refused(409u16, "This session is not in the village now.") }
+    if answers && (if member.ask is .Some(ask) { ask.id != m.ask } else { true }) { return refused(409u16, "This question is answered already.") }
+    try {
+        if answers { rex.answer(member, m.answers)? } else { rex.reply(member, m.text)? }
+        http.Response.json(200u16, Sent { ok: true })
+    } catch { fleet.Stuck { message } => refused(409u16, message) }
+}
+
+priv fn refused(status: u16, error: str) -> http.Response {
+    http.Response.json(status, Refused { ok: false, error: error.clone() })
+}
+
+/// The `blockId` of a focus request, when it looks like `block:0123-abcd`.
+priv fn block_id(body: [u8]) -> Option<str> {
+    let v: std.json.Value = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => return .None }
+    let id = v.get_view("blockId")?.as_str()?
+    if !id.starts_with("block:") || id.len() == 6 { return .None }
+    for i in 6..id.len() {
+        let b = id.byte(i)
+        if b != '-' && !std.text.is_ascii_digit(b) && !(b >= 'a' && b <= 'f') { return .None }
+    }
+    .Some(id)
+}

@@ -1,0 +1,8 @@
+/// The page: the panels and the logic of the village, compiled to WebAssembly.
+Package {
+    name: "scene"
+    entry: "scene.root"
+    deps: [Dep { name: "model" }, Dep { name: "pixel" }]
+    caps: []
+    ffi: Ffi { symbols: ["village_*", "page_*"] }
+}

@@ -1,0 +1,332 @@
+/// The sessions and subagents that Claude Code and Pi record on disk.
+namespace fleet
+
+priv const ACTIVE_MS: i64 = 180_000
+priv const OPEN_TOOL_MS: i64 = 3_600_000
+priv const RESUMED_MS: i64 = 5000
+priv const ABANDONED_MS: i64 = 21_600_000
+priv const KEEP_FINISHED_MS: i64 = 2_700_000
+
+/// Where the sessions are.
+@derive(Eq, Show)
+pub struct Folders { pub home: str, pub claude: str, pub pi: str }
+
+pub fn Folders.find() -> Folders needs { std.sys.Env } {
+    let home = std.sys.home_dir() ?? ""
+    Folders {
+        claude: folder_or("CLAUDE_CONFIG_DIR", std.path.join(home, ".claude"))
+        pi: folder_or("PI_CODING_AGENT_DIR", std.path.join(home, ".pi/agent"))
+        home
+    }
+}
+
+priv fn folder_or(name: str, move fallback: str) -> str needs { std.sys.Env } {
+    let given = std.sys.Env.var(name) ?? ""
+    if given.is_empty() { fallback } else { given }
+}
+
+/// The record that a running main session keeps about itself.
+pub struct Session {
+    harness: model.Harness,
+    pid: i64,
+    id: str,
+    name: str,
+    cwd: str,
+    status: str,
+    /// The transcript, when the record names it.
+    file: str,
+    started_at: Option<i64>,
+    updated_at: Option<i64>,
+}
+
+priv fn session_of(harness: model.Harness, pid: i64, v: std.json.Value) -> Session {
+    Session {
+        harness
+        pid
+        id: text_at(v, "sessionId")
+        name: text_at(v, "name")
+        cwd: text_at(v, "cwd")
+        status: text_at(v, "status")
+        file: text_at(v, "sessionFile")
+        started_at: number_at(v, "startedAt")
+        updated_at: number_at(v, "updatedAt")
+    }
+}
+
+/// Adds a session. A later record for the same process replaces the earlier one.
+priv fn put_session(mut sessions: Vec<Session>, move session: Session) {
+    for i in 0..sessions.len() {
+        if sessions[i].pid == session.pid {
+            sessions[i] = move session
+            return
+        }
+    }
+    sessions.push(move session)
+}
+
+priv fn claude_sessions(folders: Folders) -> Vec<Session> needs { std.sys.Fs, std.sys.Process } {
+    let dir = std.path.join(folders.claude, "sessions")
+    let out: Vec<Session> = []
+    for entry in list_dir(dir) {
+        if !entry.name.ends_with(".json") || !is_number(entry.name[0..entry.name.len() - 5]) { continue }
+        let .Some(v) = read_json(std.path.join(dir, entry.name)) else { continue }
+        let pid = whole_at(v, "pid")
+        if text_at(v, "kind") != "interactive" || !is_alive(pid) { continue }
+        put_session(mut out, session_of(.Claude, pid, v))
+    }
+    out
+}
+
+priv fn is_number(text: str) -> bool {
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return false }
+    }
+    !text.is_empty()
+}
+
+priv fn pi_sessions(folders: Folders) -> Vec<Session> needs { std.sys.Fs, std.sys.Process } {
+    let dir = std.path.join(folders.pi, "fleet/sessions")
+    let out: Vec<Session> = []
+    for entry in list_dir(dir) {
+        if !entry.name.ends_with(".json") { continue }
+        let file = std.path.join(dir, entry.name)
+        let .Some(v) = read_json(file) else { continue }
+        let pid = whole_at(v, "pid")
+        if pid <= 0 { continue }
+        if !is_alive(pid) {
+            // Pi leaves the record behind when it stops without a clean exit.
+            std.sys.Fs.remove(file) ?? ()
+            continue
+        }
+        put_session(mut out, session_of(.Pi, pid, v))
+    }
+    out
+}
+
+/// A main session or a subagent, with what is needed to link it to the others.
+pub struct Entry {
+    member: model.Member,
+    cwd: str,
+    /// For a mayor its own session, for an agent the session that it belongs to.
+    session: str,
+    tool_use: str = "",
+    spawn_calls: Vec<str> = [],
+    resolved: bool = false,
+}
+
+/// The cached reader of the files that Claude Code and Pi write.
+pub struct Scanner {
+    folders: Folders,
+    transcripts: Transcripts,
+    /// The transcript of each Claude session ID.
+    files: std.Map<str, str>,
+    /// What each omp agent was started for, by transcript.
+    briefs: std.Map<str, OmpBrief>,
+}
+
+pub fn Scanner.new(move folders: Folders) -> Scanner {
+    Scanner { transcripts: Transcripts.new(folders.home), folders, files: Map.new(), briefs: Map.new() }
+}
+
+/// Every subagent of Claude Code that was active in the last hours.
+pub fn Scanner.claude_agents(mut s: Scanner, now: i64) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    let projects = std.path.join(s.folders.claude, "projects")
+    for project in list_dir(projects) {
+        if project.kind != std.sys.FileKind.Dir { continue }
+        let project_dir = std.path.join(projects, project.name)
+        for session in list_dir(project_dir) {
+            if session.kind != std.sys.FileKind.Dir { continue }
+            let dir = std.path.join(std.path.join(project_dir, session.name), "subagents")
+            for file in list_dir(dir) {
+                let .Ok(base) = (try std.text.strip_suffix(file.name, ".meta.json")) else { continue }
+                if s.claude_agent(dir, base, session.name, now) is .Some(entry) { out.push(move entry) }
+            }
+        }
+    }
+    link_spawns(mut out)
+    out
+}
+
+priv fn Scanner.claude_agent(mut s: Scanner, dir: str, base: str, session: str, now: i64) -> Option<Entry> needs { std.sys.Fs } {
+    let meta_file = std.path.join(dir, "$base.meta.json")
+    let transcript = std.path.join(dir, "$base.jsonl")
+    let meta_stat = stat_of(meta_file)?
+    let stat = stat_of(transcript)?
+    let written = stat.modified.ns / 1_000_000
+    let meta_written = meta_stat.modified.ns / 1_000_000
+    let updated_at = std.num.max(written, meta_written)
+    if now - updated_at > ABANDONED_MS { return .None }
+    let meta = read_json(meta_file)?
+    let info = s.transcripts.read_at(transcript, stat)?
+    let quiet = now - written
+    let resumed = written - meta_written > RESUMED_MS && quiet < ACTIVE_MS
+    let finished = is_set(meta, "finished") && !resumed
+    let status: model.Status = if finished { finished_status(info.failed, info.handback) } else { running_status(quiet, info.open_tools) }
+    if finished && status != model.Status.Asking && now - updated_at > KEEP_FINISHED_MS { return .None }
+    let id: str = if base.starts_with("agent-") { base[6..].clone() } else { base.clone() }
+    .Some(Entry {
+        session: session.clone()
+        tool_use: text_at(meta, "toolUseId")
+        cwd: info.cwd.clone()
+        spawn_calls: info.spawn_calls.clone()
+        member: model.Member {
+            id
+            agent_type: text_at(meta, "agentType")
+            description: text_at(meta, "description")
+            branch: some_text(info.branch.clone())
+            handback: some_text(clip(info.handback, 600))
+            started_at: info.started_at
+            updated_at: .Some(updated_at)
+            finished_at: if finished { .Some(updated_at) } else { .None }
+            ..member_of(.Claude, .Agent, status, info)
+        }
+    })
+}
+
+/// Whether a field has a value that counts as true.
+priv fn is_set(v: std.json.Value, key: str) -> bool {
+    let .Some(field) = v.get_view(key) else { return false }
+    match field.kind() {
+        .Null => false
+        .Bool => field.as_bool() ?? false
+        .Number => (field.as_f64() ?? 0.0) != 0.0
+        .Str => field.len() > 0 || !(field.as_str() ?? "").is_empty()
+        _ => true
+    }
+}
+
+priv fn member_of(harness: model.Harness, kind: model.Role, status: model.Status, info: Info) -> model.Member {
+    model.Member {
+        id: ""
+        harness
+        kind
+        agent_type: ""
+        status
+        current: info.current()
+        recent: info.recent.clone()
+        thinking: status == model.Status.Running && info.is_thinking()
+        model: some_text(info.model.clone())
+        effort: some_text(info.effort.clone())
+    }
+}
+
+priv fn finished_status(failed: bool, handback: str) -> model.Status {
+    if failed && handback.is_empty() { return .Failed }
+    if word_at(handback, skip_spaces(handback, 0), ["BLOCKED"]) { .Asking } else { .Succeeded }
+}
+
+/// A long tool call writes nothing, so an open call counts as work for longer.
+priv fn running_status(quiet: i64, open_tools: u64) -> model.Status {
+    if quiet < ACTIVE_MS || (open_tools > 0 && quiet < OPEN_TOOL_MS) { .Running } else { .Pending }
+}
+
+/// Every subagent that the Pi fleet extension recorded in the last hours.
+pub fn Scanner.pi_agents(mut s: Scanner, now: i64) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    let root = std.path.join(s.folders.pi, "fleet/subagents")
+    for session in list_dir(root) {
+        let dir = std.path.join(root, session.name)
+        for file in list_dir(dir) {
+            if !file.name.ends_with(".meta.json") { continue }
+            let .Some(meta) = read_json(std.path.join(dir, file.name)) else { continue }
+            if s.pi_agent(meta, now) is .Some(entry) { out.push(move entry) }
+        }
+    }
+    link_spawns(mut out)
+    out
+}
+
+priv fn Scanner.pi_agent(mut s: Scanner, meta: std.json.Value, now: i64) -> Option<Entry> needs { std.sys.Fs } {
+    let id = text_at(meta, "sessionId")
+    let started_at = number_at(meta, "startedAt")
+    let written: i64 = 0
+    let info = Info {}
+    if pi_transcript(text_at(meta, "sessionDir"), id) is .Some(file) && stat_of(file) is .Some(stat) {
+        if s.transcripts.read_at(file, stat) is .Some(found) {
+            written = stat.modified.ns / 1_000_000
+            info = move found
+        }
+    }
+    let ended_at = number_at(meta, "finishedAt") ?? 0
+    let updated_at = std.num.max(written, std.num.max(ended_at, started_at ?? 0))
+    if now - updated_at > ABANDONED_MS { return .None }
+    let finished = is_set(meta, "finished")
+    let quiet = now - (if written > 0 { written } else { started_at ?? now })
+    let status: model.Status = if finished {
+        finished_status(is_set(meta, "failed"), info.handback)
+    } else {
+        running_status(quiet, info.open_tools)
+    }
+    let finished_at: Option<i64> = if finished { .Some(if ended_at > 0 { ended_at } else { updated_at }) } else { .None }
+    if finished_at is .Some(at) && status != model.Status.Asking && now - at > KEEP_FINISHED_MS { return .None }
+    let report: str = if info.handback.is_empty() { text_at(meta, "error") } else { cut(collapse(info.handback), 600).to_owned() }
+    keep_first(mut info.model, text_at(meta, "model"))
+    keep_first(mut info.effort, text_at(meta, "thinking"))
+    .Some(Entry {
+        session: text_at(meta, "rootSession")
+        tool_use: text_at(meta, "toolUseId")
+        cwd: info.cwd.clone()
+        spawn_calls: info.spawn_calls.clone()
+        member: model.Member {
+            id
+            agent_type: text_at(meta, "agentType")
+            description: text_at(meta, "description")
+            handback: some_text(report)
+            started_at: if (started_at ?? 0) != 0 { started_at } else { info.started_at }
+            updated_at: .Some(updated_at)
+            finished_at
+            ..member_of(.Pi, .Agent, status, info)
+        }
+    })
+}
+
+priv fn keep_first(mut target: str, move fallback: str) {
+    if target.is_empty() { target = move fallback }
+}
+
+priv fn pi_transcript(dir: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    if dir.is_empty() || id.is_empty() { return .None }
+    for file in list_dir(dir) {
+        if file.name.ends_with("_$id.jsonl") { return .Some(std.path.join(dir, file.name)) }
+    }
+    .None
+}
+
+/// Sets `spawned_by` on the agents that another agent of the list started.
+priv fn link_spawns(mut agents: Vec<Entry>) {
+    let spawner: std.Map<str, str> = Map.new()
+    for agent in agents {
+        for call in agent.spawn_calls { spawner.insert(call.clone(), agent.member.id.clone()) }
+    }
+    for i in 0..agents.len() {
+        if !agents[i].tool_use.is_empty() { agents[i].member.spawned_by = spawner.lookup(agents[i].tool_use) }
+    }
+}
+
+/// The transcript of a main session, or nothing when it has none.
+pub fn Scanner.session_info(mut s: Scanner, session: Session) -> Option<Info> needs { std.sys.Fs } {
+    if session.harness != model.Harness.Claude {
+        if session.file.is_empty() { return .None }
+        return s.transcripts.read(session.file, if session.harness == model.Harness.Omp { Format.Omp } else { .Common })
+    }
+    let file = s.claude_transcript(session.id)?
+    s.transcripts.read(file)
+}
+
+priv fn Scanner.claude_transcript(mut s: Scanner, id: str) -> Option<str> needs { std.sys.Fs } {
+    if id.is_empty() { return .None }
+    if s.files.lookup(id) is .Some(known) {
+        if stat_of(known).is_some() { return .Some(known) }
+        let _ = s.files.remove(id)
+    }
+    let projects = std.path.join(s.folders.claude, "projects")
+    for project in list_dir(projects) {
+        let file = std.path.join(std.path.join(projects, project.name), "$id.jsonl")
+        if stat_of(file).is_some() {
+            s.files.insert(id.clone(), file.clone())
+            return .Some(file)
+        }
+    }
+    .None
+}

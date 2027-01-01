@@ -1,0 +1,96 @@
+/// The millwheel and the pool below it, in motion.
+namespace pixel
+
+/// How many positions the wheel has in one turn, and how many it passes in a second at full speed.
+const WHEEL_STEPS: i32 = 48
+priv const WHEEL_SPEED: f64 = 14.0
+/// The left top corner of the wheel.
+priv const WHEEL_X: i32 = 410
+priv const WHEEL_Y: i32 = 208
+
+priv const FOAM: u32 = 0xffffff
+priv const SHINE: u32 = 0xb6dcfa
+priv const SHALLOW: u32 = 0x86c2f4
+
+struct Mill {
+    wheels: Vec<Picture>,
+    /// From `0` when it stands still to `1` at full speed.
+    speed: f64 = 0.0,
+    /// How far the wheel turned, in positions.
+    turn: f64 = 0.0,
+}
+
+fn Mill.new() -> Mill { Mill { wheels: [wheel(i) for i in 0..WHEEL_STEPS] } }
+
+/// The wheel gains speed while someone works, and runs out slowly after that.
+fn Mill.update(mut m: Mill, busy: bool, delta: f64) {
+    m.speed = if busy { std.f64.min(1.0, m.speed + delta * 1.2) } else { std.f64.max(0.0, m.speed - delta * 0.6) }
+    m.turn += delta * m.speed * WHEEL_SPEED
+}
+
+/// The wheel turns against the clock, so that its paddles push the water into the pool.
+fn Mill.paint_wheel(m: Mill, mut p: Picture) {
+    let step = WHEEL_STEPS - 1 - m.turn.to_i64().to_i32() % WHEEL_STEPS
+    p.draw(m.wheels[step.to_u64()], WHEEL_X, WHEEL_Y)
+    let drops = (m.speed * 9.0).to_i32()
+    for n in 0..drops {
+        // Water falls from the paddles that come up on the right side.
+        let part = (m.turn / 9.0 + hash(n, 1, 31)) % 1.0
+        let (x, y) = (438 + (hash(n, 2, 31) * 8.0).to_i32(), 216 + (hash(n, 3, 31) * 8.0).to_i32())
+        p.rect(x + round(part * 2.0), y + round(part * part * 20.0), 1, 2, if n % 3 == 0 { FOAM } else { SHINE })
+    }
+}
+
+/// Light on the water that is always there, and the stream from the wheel while it turns.
+fn Mill.paint_water(m: Mill, mut p: Picture, shore: Vec<(i32, i32)>, t: f64) {
+    let tide = (t * 2.5).to_i64().to_i32()
+    for (x, y) in shore {
+        // Short light lines that run along the shore.
+        if (x + y * 2 + tide * 2) % 14 < 5 { p.dot(x, y, SHALLOW) }
+    }
+    for n in 0..16i32 {
+        // Each wave drifts to the right. It grows, and then it fades.
+        let clock = t * 0.22 + hash(n, 1, 32)
+        let (part, round_no) = (clock % 1.0, clock.to_i64().to_i32())
+        let x = 424 + (hash(n, round_no, 33) * 68.0).to_i32() + round(part * 9.0)
+        let y = 214 + (hash(n, round_no, 34) * 62.0).to_i32()
+        let w = round(std.f64.sin(part * std.f64.PI) * 6.0)
+        if w < 1 || !is_deep(x - 2, y) || !is_deep(x + w + 2, y + 1) { continue }
+        p.rect(x, y, w, 1, SHINE)
+        if w > 3 { p.rect(x + 2, y + 1, w - 2, 1, SHINE) }
+    }
+    if m.speed <= 0.0 { return }
+    // Rings that grow from the wheel.
+    for n in 0..3i32 {
+        let part = (m.turn / 42.0 + n.to_f64() / 3.0) % 1.0
+        if part > m.speed { continue }
+        let (rx, ry) = (6.0 + part * 34.0, 3.0 + part * 20.0)
+        for i in 0..90i32 {
+            if (i + n * 3) % 9 > (if part < 0.5 { 5 } else { 2 }) { continue }
+            let (s, c) = std.f64.sin_cos(i.to_f64() / 90.0 * std.f64.TAU)
+            let (x, y) = (434 + round(c * rx), 238 + round(s * ry))
+            if is_deep(x, y) { p.dot(x, y, if part < 0.4 { SHINE } else { SHALLOW }) }
+        }
+    }
+    // Foam that the stream carries away.
+    for n in 0..(m.speed * 14.0).to_i32() {
+        let part = (m.turn / 26.0 + hash(n, 4, 31)) % 1.0
+        let (x, y) = (430 + round(part * 34.0), 236 + round((hash(n, 5, 31) - 0.4) * (6.0 + part * 16.0)))
+        if !is_deep(x, y) || !is_deep(x + 3, y) { continue }
+        p.rect(x, y, if part < 0.3 { 2 } else if part < 0.7 { 3 } else { 1 }, 1, if part < 0.6 { FOAM } else { SHINE })
+    }
+}
+
+/// Whether a point is in the blue part of the pool, away from its edge.
+priv fn is_deep(x: i32, y: i32) -> bool { wet(x - 2, y - 3) && wet(x + 2, y) && wet(x, y + 2) && wet(x - 2, y) }
+
+/// The points of the pool a little inside its edge.
+fn shore_line() -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    for y in 200..290i32 {
+        for x in 412..512i32 {
+            if is_deep(x, y) && !(is_deep(x - 1, y) && is_deep(x + 1, y) && is_deep(x, y - 1) && is_deep(x, y + 1)) { out.push((x, y)) }
+        }
+    }
+    out
+}

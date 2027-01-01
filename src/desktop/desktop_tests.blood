@@ -1,0 +1,140 @@
+namespace desktop
+
+priv fn agent(id: str, status: model.Status) -> model.Member {
+    model.Member { id: id.clone(), harness: .Claude, kind: .Agent, agent_type: "Explore", description: "Find the port", status, project_id: "p1", project_name: "fab" }
+}
+
+priv fn mayor(id: str, status: model.Status) -> model.Member {
+    model.Member {
+        kind: .Mayor
+        agent_type: "mayor"
+        name: "Main"
+        description: ""
+        activity: "Which color?"
+        rex: .Some(model.RexLink { session_id: "s", session_label: .None, block_id: "block:1" })
+        ..agent(id, status)
+    }
+}
+
+priv fn fleet(move agents: Vec<model.Member>) -> model.State {
+    model.State { mode: .Live, projects: [model.Project { id: "p1", name: "fab", worktrees: [] }, model.Project { id: "p2", name: "mist", worktrees: [] }], agents }
+}
+
+test "the menu bar crate has whole pixels on a Retina display" {
+    for open in [false, true] {
+        let small = crate_bitmap(CRATE_SIDE, open)
+        let side = CRATE_SIDE * 2
+        let large = crate_bitmap(side, open)
+        for y in 0..side {
+            for x in 0..side {
+                let alpha = large[(y * side + x) * 4 + 3]
+                assert alpha == 0 || alpha == 255
+                assert alpha == small[(y / 2 * CRATE_SIDE + x / 2) * 4 + 3]
+            }
+        }
+    }
+}
+
+test "an agent that starts to wait gives one notice" {
+    let w = Watch {}
+    assert w.update(fleet([mayor("m", .Running), agent("demo0", .Running)])).is_empty()
+    let asking = model.Member { handback: .Some("\n BLOCKED: Which port?"), parent_id: .Some("m"), ..agent("demo0", .Asking) }
+    let notices = w.update(fleet([mayor("m", .Running), asking.clone()]))
+    assert notices == [Notice { title: "Find the port has a question", subtitle: "fab", body: "Which port?", agent: "demo0" }]
+    assert w.update(fleet([mayor("m", .Running), asking.clone()])).is_empty()
+    // An agent that leaves and comes back waits again.
+    assert w.update(fleet([mayor("m", .Running)])).is_empty()
+    assert w.update(fleet([asking])).len() == 1
+}
+
+test "a waiting session shows its message, and an empty report has a default text" {
+    let w = Watch {}
+    let first = w.update(fleet([mayor("m", .Asking)]))
+    assert first == [Notice { title: "Main waits for you", subtitle: "fab", body: "Which color?", agent: "m" }]
+    let next = w.update(fleet([mayor("m", .Asking), agent("demo0", .Asking)]))
+    assert next.len() == 1 && next[0].body == "Open the village to see it." && next[0].agent == "demo0"
+}
+
+test "the first snapshot puts all who wait in one notice" {
+    let w = Watch {}
+    let notices = w.update(fleet([mayor("m", .Asking), agent("demo0", .Asking), agent("x", .Running)]))
+    assert notices == [Notice { title: "2 agents wait for you", body: "👑 Main (fab)\nFind the port (fab)", agent: "m" }]
+}
+
+test "the title counts who works and who waits" {
+    let w = Watch {}
+    assert w.title() == "" && !w.lid_open()
+    let _ = w.update(fleet([agent("a", .Running), agent("b", .Running), agent("c", .Asking), agent("d", .Pending)]))
+    assert w.title() == " 2 · 1 waiting" && w.lid_open()
+    let _ = w.update(fleet([agent("c", .Asking)]))
+    assert w.title() == " 1 waiting" && !w.lid_open()
+    let _ = w.update(fleet([agent("a", .Running)]))
+    assert w.title() == " 1"
+}
+
+test "the menu lists who waits and the projects" {
+    let w = Watch {}
+    assert w.menu(true) == [Item.Open, .Separator, .Login { on: true }, .Separator, .Quit]
+    let _ = w.update(fleet([mayor("m", .Asking), agent("a", .Running)]))
+    assert w.menu(false) == [
+        Item.Open, .Separator,
+        .Header { text: "Waiting for you" }, .Answer { text: "👑 Main  (fab)", id: "m" }, .Separator,
+        .Header { text: "Projects" }, .Project { text: "fab: 1 working", id: "p1" }, .Project { text: "mist", id: "p2" }, .Separator,
+        .Login { on: false }, .Separator, .Quit,
+    ]
+}
+
+test "a saved window returns only when a display shows it" {
+    let main = Bounds { x: 0.0, y: 33.0, width: 1512.0, height: 900.0 }
+    let text = "{\"x\":73,\"y\":73,\"width\":1555,\"height\":975}"
+    assert saved_bounds(text, [main]) == Option.Some(Bounds { x: 73.0, y: 73.0, width: 1555.0, height: 975.0 })
+    assert saved_bounds("{\"x\":1600,\"y\":73,\"width\":900,\"height\":700}", [main]).is_none()
+    assert saved_bounds("{\"x\":1600,\"y\":73,\"width\":900,\"height\":700}", [main, Bounds { x: 1512.0, ..main }]).is_some()
+    assert saved_bounds("{\"x\":-700,\"y\":73,\"width\":700,\"height\":700}", [main]).is_none()
+    assert saved_bounds("{\"x\":0", [main]).is_none()
+    let small = saved_bounds("{\"x\":0,\"y\":40,\"width\":1,\"height\":1}", [main]) ?? main
+    assert small.width == MIN_WIDTH && small.height == MIN_HEIGHT
+}
+
+test "window coordinates survive the change of axis" {
+    let b = Bounds { x: 73.0, y: 60.0, width: 900.0, height: 700.0 }
+    assert b.to_appkit(1000.0) == objc.CgRect.new(73.0, 240.0, 900.0, 700.0)
+    assert Bounds.from_appkit(b.to_appkit(1000.0), 1000.0) == b
+}
+
+test "the port comes from the ready line only" {
+    assert ready_port("Cratebury is open at http://127.0.0.1:4778") == Option.Some(4778u16)
+    assert ready_port("Cratebury is open at http://127.0.0.1:50123 (demo fleet)") == Option.Some(50123u16)
+    for line in ["", "Cratebury is open at ", "Cratebury is open at http://127.0.0.1:", "Cratebury is open at http://127.0.0.1:99999999999999999999", "Cratebury is open at http://127.0.0.1:70000"] {
+        assert ready_port(line).is_none()
+    }
+}
+
+test "fleet events arrive whole from pieces of any size" {
+    let text: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nretry: 2000\n\n: ping\n\nevent: fleet\ndata: {\"é\":1}\n\nevent: other\ndata: no\n\nevent: fleet\r\ndata: 2\r\n\r\n"
+    for size in 1..=text.len() {
+        let r = EventReader {}
+        let got: Vec<str> = []
+        let bytes = std.bytes.of_str(text)
+        let at: u64 = 0
+        while at < bytes.len() {
+            let end = std.num.min<u64>(at + size, bytes.len())
+            for data in r.push(bytes.view_of()[at..end])? { got.push(data.clone()) }
+            at = end
+        }
+        assert got == ["{\"é\":1}", "2"]
+    }
+}
+
+test "a refused request and bad text fail" {
+    let refused = try { let r = EventReader {}; let _ = r.push(std.bytes.of_str("HTTP/1.1 403 Forbidden\r\n"))?; false } catch { BadStream { .. } => true }
+    assert refused
+    let broken = try { let r = EventReader {}; let _ = r.push([0xff, '\n'])?; false } catch { BadStream { .. } => true }
+    assert broken
+}
+
+test "PATH keeps the login shell first and each folder one time" {
+    assert marked_path("hello\n__PATH__/a:/b__PATH__") == "/a:/b"
+    assert marked_path("__PATH__/a") == "" && marked_path("") == ""
+    assert join_path("/a:/usr/bin", "/usr/bin::/c", "/Users/me") == "/a:/usr/bin:/c:/opt/homebrew/bin:/usr/local/bin:/Users/me/.local/bin:/bin:/usr/sbin:/sbin"
+}

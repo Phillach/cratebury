@@ -1,0 +1,30 @@
+/// The saved window position, in the screen coordinates of the file: points from the top left of
+/// the first display, with Y down.
+namespace desktop
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Bounds { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+
+pub const MIN_WIDTH: f64 = 640.0
+pub const MIN_HEIGHT: f64 = 480.0
+
+/// Converts from AppKit, which measures up from the bottom of a first display `screen_height` high.
+pub fn Bounds.from_appkit(r: objc.CgRect, screen_height: f64) -> Bounds {
+    Bounds { x: r.origin.x, y: screen_height - r.origin.y - r.size.height, width: r.size.width, height: r.size.height }
+}
+
+pub fn Bounds.to_appkit(b: Bounds, screen_height: f64) -> objc.CgRect {
+    objc.CgRect.new(b.x, screen_height - b.y - b.height, b.width, b.height)
+}
+
+pub fn Bounds.overlaps(a: Bounds, b: Bounds) -> bool {
+    a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+}
+
+/// The bounds in `text`, when a part of them is in one of the work `areas`.
+pub fn saved_bounds(text: str, areas: [Bounds]) -> Option<Bounds> {
+    let saved = std.json.decode<Bounds>(text) catch { std.json.Bad { .. } => return .None }
+    let size = Bounds { width: std.num.max<f64>(saved.width, MIN_WIDTH), height: std.num.max<f64>(saved.height, MIN_HEIGHT), ..saved }
+    for area in areas { if size.overlaps(area) { return .Some(size) } }
+    .None
+}

@@ -1,0 +1,452 @@
+/// Reads the state of a session from the start and the end of its transcript.
+///
+/// A `*_record` function for each format turns one line into a `Record`. The rest does not depend on
+/// the program that wrote the file.
+namespace fleet
+
+priv const TAIL_STEPS: [u64; 4] = [262_144, 1_048_576, 4_194_304, 16_777_216]
+priv const HEAD_BYTES: u64 = 16_384
+priv const RECENT_LIMIT: u64 = 8
+
+@derive(Copy, Eq)
+pub enum Format {
+    /// Claude Code or Pi, which the line itself shows.
+    Common
+    Omp
+}
+
+priv struct Call {
+    id: str,
+    tool: str,
+    input: Input,
+    /// The question, when the call asks the user.
+    ask: Option<model.Ask> = .None,
+}
+
+priv enum Said {
+    Nothing
+    /// With `is_latest`, its text replaces the report of an earlier turn.
+    Assistant { calls: Vec<Call>, text: str, ends_turn: bool, is_latest: bool }
+    User { starts_turn: bool, results: Vec<str> }
+    /// The session is closed.
+    Exit
+}
+
+/// One line of a transcript. Texts are empty when the line does not have them.
+priv struct Record {
+    stamped: bool = false,
+    at: Option<i64> = .None,
+    cwd: str = "",
+    branch: str = "",
+    model: str = "",
+    effort: str = "",
+    api_error: bool = false,
+    said: Said = Said.Nothing,
+}
+
+/// What a transcript says about its session.
+pub struct Info {
+    pub started_at: Option<i64> = .None,
+    pub cwd: str = "",
+    pub branch: str = "",
+    pub model: str = "",
+    pub effort: str = "",
+    /// The newest step first.
+    pub recent: Vec<model.Step> = [],
+    /// Whether the last tool result came back, so that the model has the turn.
+    pub waiting_on_model: bool = false,
+    pub handback: str = "",
+    pub failed: bool = false,
+    pub open_tools: u64 = 0,
+    /// When the last turn ended, while no new one started.
+    pub ended_at: Option<i64> = .None,
+    /// The IDs of the tool calls that started a subagent.
+    pub spawn_calls: Vec<str> = [],
+    /// The question that the user has not answered yet.
+    pub ask: Option<model.Ask> = .None,
+}
+
+pub fn Info.current(info: Info) -> Option<model.Step> { info.recent.get_cloned(0) }
+
+pub fn Info.is_thinking(info: Info) -> bool {
+    info.open_tools == 0 && (info.waiting_on_model || info.recent.is_empty())
+}
+
+// Formats
+
+priv fn record_of(v: std.json.Value, format: Format) -> Record {
+    if format == Format.Omp { return omp_record(v) }
+    match text_at(v, "type") {
+        "session" | "model_change" | "thinking_level_change" | "message" => pi_record(v)
+        _ => claude_record(v)
+    }
+}
+
+priv fn stamped(v: std.json.Value) -> Record {
+    Record { stamped: !text_at(v, "timestamp").is_empty(), at: time_at(v, "timestamp") }
+}
+
+priv fn claude_record(v: std.json.Value) -> Record {
+    let r = Record {
+        cwd: text_at(v, "cwd")
+        branch: text_at(v, "gitBranch")
+        effort: text_at(v, "effort")
+        api_error: flag_at(v, "isApiErrorMessage")
+        ..stamped(v)
+    }
+    if text_at(v, "type") == "api-request" && v.get_view("params") is .Some(params) {
+        r.model = text_at(params, "model")
+        if r.effort.is_empty() && params.get_view("output_config") is .Some(config) { r.effort = text_at(config, "effort") }
+        if r.effort.is_empty() && params.get_view("thinking") is .Some(thinking) && text_at(thinking, "type") == "disabled" {
+            r.effort = "off"
+        }
+    }
+    let .Some(message) = v.get_view("message") else { return r }
+    let parts = items_at(message, "content")
+    match text_at(message, "role") {
+        "assistant" => {
+            let calls: Vec<Call> = []
+            for part in parts {
+                if text_at(part, "type") == "tool_use" {
+                    let (id, tool, input) = (text_at(part, "id"), text_at(part, "name"), part.get_view("input"))
+                    let ask: Option<model.Ask> = if tool == "AskUserQuestion" { listed_ask(id, input, true) } else { .None }
+                    calls.push(Call { id, tool, input: claude_input(input), ask })
+                }
+            }
+            let model = text_at(message, "model")
+            if !model.is_empty() { r.model = move model }
+            r.said = Said.Assistant { calls, text: text_of(parts), ends_turn: text_at(message, "stop_reason") == "end_turn", is_latest: false }
+        }
+        "user" => {
+            let results: Vec<str> = []
+            for part in parts {
+                if text_at(part, "type") == "tool_result" { results.push(text_at(part, "tool_use_id")) }
+            }
+            let text = user_text(message, parts)
+            // Claude Code marks answers from a parent agent as meta, like the reminders and task
+            // notifications that it injects. Only an answer makes the last report obsolete.
+            let answers = !flag_at(v, "isMeta") || (if v.get_view("origin") is .Some(origin) {
+                text_at(origin, "kind") is "coordinator" | "peer"
+            } else {
+                false
+            })
+            r.said = Said.User { starts_turn: results.is_empty() && answers && is_prompt(text), results }
+        }
+        _ => {}
+    }
+    r
+}
+
+priv fn claude_input(fields: Option<view std.json.Value>) -> Input {
+    let .Some(v) = fields else { return Input {} }
+    let file = text_at(v, "file_path")
+    Input {
+        file: if file.is_empty() { text_at(v, "notebook_path") } else { move file }
+        command: text_at(v, "command")
+        description: text_at(v, "description")
+        pattern: text_at(v, "pattern")
+        path: text_at(v, "path")
+        query: text_at(v, "query")
+        url: text_at(v, "url")
+        agent: text_at(v, "subagent_type")
+        skill: text_at(v, "skill")
+        message: text_at(v, "message")
+    }
+}
+
+priv fn pi_record(v: std.json.Value) -> Record {
+    let r = stamped(v)
+    match text_at(v, "type") {
+        "session" => { r.cwd = text_at(v, "cwd") }
+        "model_change" => { r.model = text_at(v, "modelId") }
+        "thinking_level_change" => { r.effort = text_at(v, "thinkingLevel") }
+        _ => {
+            let .Some(message) = v.get_view("message") else { return r }
+            let parts = items_at(message, "content")
+            match text_at(message, "role") {
+                "toolResult" => { r.said = Said.User { starts_turn: false, results: [text_at(message, "toolCallId")] } }
+                "user" => { r.said = Said.User { starts_turn: is_prompt(user_text(message, parts)), results: [] } }
+                "assistant" => {
+                    let calls: Vec<Call> = []
+                    for part in parts {
+                        if text_at(part, "type") == "toolCall" {
+                            calls.push(pi_call(text_at(part, "id"), text_at(part, "name"), part.get_view("arguments")))
+                        }
+                    }
+                    let stop = text_at(message, "stopReason")
+                    r.model = text_at(message, "model")
+                    r.effort = text_at(message, "thinkingLevel")
+                    r.api_error = stop == "error"
+                    r.said = Said.Assistant { calls, text: text_of(parts), ends_turn: stop is "stop" | "end_turn", is_latest: false }
+                }
+                _ => {}
+            }
+        }
+    }
+    r
+}
+
+/// A Pi tool call, with the tool and field names of Claude Code.
+priv fn pi_call(move id: str, move name: str, arguments: Option<view std.json.Value>) -> Call {
+    let .Some(v) = arguments else { return Call { id, tool: pi_tool(name), input: Input {} } }
+    let path = text_at(v, "path")
+    let input: Input = match name {
+        "read" | "edit" | "write" => Input { file: path }
+        "bash" => Input { command: text_at(v, "command") }
+        "grep" => Input { pattern: text_at(v, "pattern") }
+        "find" => Input { pattern: text_or(v, "pattern", path) }
+        "ls" => Input { path: if path.is_empty() { "." } else { move path } }
+        "web_search" => Input { query: text_or(v, "query", first_text(v, "queries")) }
+        "fetch_content" => Input { url: text_or(v, "url", first_text(v, "urls")) }
+        "agent" => Input {
+            agent: text_at(v, "agent")
+            description: text_or(v, "description", cut(text_at(v, "task"), 60).to_owned())
+        }
+        _ => claude_input(arguments)
+    }
+    // The form of Pi is not known well enough to fill it in.
+    let ask: Option<model.Ask> = if name == "ask_user_question" { listed_ask(id, arguments, false) } else { .None }
+    Call { id, tool: pi_tool(name), input, ask }
+}
+
+priv fn pi_tool(name: str) -> str {
+    match name {
+        "read" => "Read"
+        "bash" => "Bash"
+        "edit" => "Edit"
+        "write" => "Write"
+        "grep" => "Grep"
+        "find" => "Glob"
+        "ls" => "LS"
+        "web_search" => "WebSearch"
+        "fetch_content" => "WebFetch"
+        "agent" => "Agent"
+        _ => name.clone()
+    }
+}
+
+priv fn text_or(v: std.json.Value, key: str, fallback: str) -> str {
+    let text = text_at(v, key)
+    if text.is_empty() { fallback.clone() } else { text }
+}
+
+priv fn first_text(v: std.json.Value, key: str) -> str {
+    for item in items_at(v, key) { return item.as_str() ?? "" }
+    ""
+}
+
+priv fn text_of(parts: Vec<view std.json.Value>) -> str {
+    let texts: Vec<str> = []
+    for part in parts {
+        if text_at(part, "type") == "text" { texts.push(text_at(part, "text")) }
+    }
+    std.text.join(texts, "\n")
+}
+
+priv fn user_text(message: std.json.Value, parts: Vec<view std.json.Value>) -> str {
+    text_or(message, "content", text_of(parts))
+}
+
+priv fn is_prompt(text: str) -> bool {
+    let start = text.trim()
+    !start.is_empty() && !start.starts_with("<system-reminder")
+}
+
+// Reading
+
+/// The records of complete lines. A line that is cut off or is not JSON is left out.
+priv fn parse_lines(bytes: [u8], drop_first: bool, format: Format) -> Vec<Record> {
+    let out: Vec<Record> = []
+    let at: u64 = if drop_first { line_end(bytes, 0) + 1 } else { 0 }
+    while at < bytes.len() {
+        let end = line_end(bytes, at)
+        if end > at && parse_line(bytes[at..end]) is .Some(v) { out.push(record_of(v, format)) }
+        at = end + 1
+    }
+    out
+}
+
+priv fn line_end(bytes: [u8], from: u64) -> u64 { std.bytes.find(bytes, from, bytes.len(), b"\n") }
+
+priv fn parse_line(line: [u8]) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse_bytes(line)
+    parsed
+}
+
+priv fn read_slice(fd: std.os.Fd, start: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, start, len, mut out)?
+    out
+}
+
+priv fn has_call(records: Vec<Record>) -> bool {
+    for r in records {
+        if r.said is .Assistant { calls, .. } && !calls.is_empty() { return true }
+    }
+    false
+}
+
+priv fn read_info(file: str, size: u64, home: str, format: Format) -> Info needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(file, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = parse_lines(read_slice(fd, 0, std.num.min(size, HEAD_BYTES))?.view_of(), false, format)
+    let tail: Vec<Record> = []
+    for bytes in TAIL_STEPS {
+        let start: u64 = if size > bytes { size - bytes } else { 0 }
+        tail = parse_lines(read_slice(fd, start, size - start)?.view_of(), start > 0, format)
+        if start == 0 || has_call(tail) { break }
+    }
+    info_of(head, move tail, home, format)
+}
+
+priv struct Progress {
+    info: Info,
+    steps: Vec<model.Step> = [],
+    /// The step of each tool call ID.
+    known: std.Map<str, u64> = Map.new(),
+    open: std.Set<str> = Set.new(),
+}
+
+priv fn info_of(head: Vec<Record>, move tail: Vec<Record>, home: str, format: Format) -> Info {
+    let p = Progress { info: Info {} }
+    for r in head {
+        if !r.stamped { continue }
+        p.info.started_at = r.at
+        p.info.cwd = r.cwd.clone()
+        p.info.branch = r.branch.clone()
+        break
+    }
+    // omp writes the effort only when it changes, which can be long before the tail.
+    if format == Format.Omp {
+        for r in head { keep(mut p.info.effort, r.effort) }
+    }
+    for r in move tail { p.add(move r, home) }
+    let Progress { info, steps, open, .. } = move p
+    info.open_tools = open.len()
+    let count = steps.len()
+    for back in 0..std.num.min(count, RECENT_LIMIT) { info.recent.push(steps[count - 1 - back].clone()) }
+    info
+}
+
+priv fn keep(mut target: str, value: str) {
+    if !value.is_empty() { target = value.clone() }
+}
+
+priv fn Progress.add(mut p: Progress, move r: Record, home: str) {
+    keep(mut p.info.cwd, r.cwd)
+    keep(mut p.info.branch, r.branch)
+    keep(mut p.info.model, r.model)
+    keep(mut p.info.effort, r.effort)
+    let Record { said, at, api_error, .. } = move r
+    match move said {
+        .Nothing => {}
+        .Exit => {
+            // Closed in the middle of a turn.
+            if p.info.ended_at.is_none() {
+                p.info.ended_at = at
+                p.info.failed = true
+            }
+        }
+        .Assistant { calls, text, ends_turn, is_latest } => {
+            p.info.ended_at = if ends_turn { at } else { .None }
+            p.info.ask = .None
+            if is_latest {
+                p.info.handback = ""
+                p.info.failed = false
+            }
+            for call in move calls { p.add_call(move call, at, home) }
+            if ends_turn && p.info.handback.is_empty() { p.info.handback = move text }
+        }
+        .User { starts_turn, results } => {
+            if starts_turn {
+                p.info.ask = .None
+                p.info.ended_at = .None
+                p.info.handback = ""
+                p.info.failed = false
+            }
+            for id in results {
+                if p.known.contains(id) { p.info.waiting_on_model = true }
+                let _ = p.open.remove(id)
+                if (if p.info.ask is .Some(ask) { ask.id == id } else { false }) { p.info.ask = .None }
+            }
+        }
+    }
+    if api_error { p.info.failed = true }
+}
+
+priv fn Progress.add_call(mut p: Progress, move call: Call, at: Option<i64>, home: str) {
+    let Call { id, tool, input, ask } = move call
+    if ask.is_some() { p.info.ask = move ask }
+    if tool == "SubagentHandback" {
+        p.info.handback = input.message.clone()
+        return
+    }
+    if p.known.lookup(id) is .Some(index) {
+        if p.steps[index].at is .None { p.steps[index].at = at }
+        return
+    }
+    if tool is "Agent" | "Task" { p.info.spawn_calls.push(id.clone()) }
+    let detail = describe(tool, input, p.info.cwd, home)
+    p.known.insert(id.clone(), p.steps.len())
+    p.open.insert(move id)
+    p.steps.push(model.Step { kind: classify(tool, input.command), tool, detail, at })
+    p.info.waiting_on_model = false
+}
+
+// Cache
+
+priv struct Reading { modified: i64, size: u64, info: Info, used: bool }
+
+/// The transcripts that were read before. A file is read again only when it changes.
+pub struct Transcripts { home: str, readings: std.Map<str, Reading> }
+
+pub fn Transcripts.new(home: str) -> Transcripts { Transcripts { home: home.clone(), readings: Map.new() } }
+
+/// The state of `file`, or nothing when it is missing.
+pub fn Transcripts.read(mut t: Transcripts, file: str, format: Format = .Common) -> Option<Info> needs { std.sys.Fs } {
+    let stat = stat_of(file) ?? return .None
+    t.read_at(file, stat, format)
+}
+
+/// Like `read`, for a caller that knows the file status.
+pub fn Transcripts.read_at(mut t: Transcripts, file: str, stat: std.sys.Stat, format: Format = .Common) -> Option<Info> needs { std.sys.Fs } {
+    if t.readings.remove(file) is .Some(hit) {
+        if hit.modified == stat.modified.ns && hit.size == stat.len {
+            let info = hit.info.clone()
+            t.readings.insert(file.clone(), Reading { used: true, ..hit })
+            return .Some(move info)
+        }
+    }
+    let info: Info = read_info(file, stat.len, t.home, format) catch { std.sys.IoError { .. } => return .None }
+    t.readings.insert(file.clone(), Reading { modified: stat.modified.ns, size: stat.len, info: info.clone(), used: true })
+    .Some(move info)
+}
+
+/// Forgets the transcripts that nothing read since the last call.
+pub fn Transcripts.sweep(mut t: Transcripts) {
+    let old = std.mem.replace(mut t.readings, Map.new())
+    for (file, reading) in move old.into_entries() {
+        if reading.used { t.readings.insert(move file, Reading { used: false, ..reading }) }
+    }
+}
+
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    stat
+}
+
+priv fn read_json(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    parse_line(bytes)
+}
+
+/// The names in `dir`, or nothing when it is missing.
+priv fn list_dir(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    std.sys.Fs.list(dir) ?? []
+}
+
+/// Whether a process exists, also when it belongs to another user.
+pub fn is_alive(pid: i64) -> bool needs { std.sys.Process } {
+    if pid <= 0 { return false }
+    try { std.sys.Process.kill(pid.to_u64(), 0)?; true } catch { std.os.Errno { code } => code == std.os.EPERM }
+}

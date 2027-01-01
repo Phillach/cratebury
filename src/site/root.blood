@@ -1,0 +1,31 @@
+/// The functions that the website and `scripts/site-art.mjs` call.
+namespace site
+
+pub extern service Out {
+    /// Takes the next state of the demo, as JSON.
+    fn fleet(json: [u8]) = "site_fleet"
+    /// Takes a picture, with its pixels as RGBA.
+    fn picture(name: [u8], pixels: [u32], w: u32, h: u32) = "site_picture"
+}
+
+/// Starts the demo fleet at `now`, in milliseconds since the Unix epoch.
+@export("site_demo")
+pub fn site_demo(now: f64) -> u64 {
+    std.hot.box_new<fleet.Demo>(fleet.Demo.new(now.to_i64()))
+}
+
+@export("site_read")
+pub fn site_read(handle: u64, now: f64) needs { Out } {
+    let .Some(demo) = std.hot.try_box_take<fleet.Demo>(handle) else { return }
+    Out.fleet(std.json.encode(demo.read(now.to_i64())))
+    let _ = std.hot.try_box_put<fleet.Demo>(handle, move demo)
+}
+
+@export("site_pictures")
+pub fn site_pictures() needs { Out } {
+    for (name, p) in pixel.drawings() { Out.picture(name, p.px, p.w.to_u32(), p.h.to_u32()) }
+}
+
+/// The entry of the package. The build keeps all exports next to it.
+@export("site_root")
+pub fn root() {}

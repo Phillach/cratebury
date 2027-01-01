@@ -1,0 +1,54 @@
+/// The menu bar crate as a template bitmap: only its alpha channel carries the drawing.
+namespace desktop
+
+/// The side of the drawing in pixels, and of the menu bar image in points.
+pub const CRATE_SIDE: u64 = 18
+
+priv const LID_DOWN: [str; 7] = [
+    "..................",
+    "..................",
+    "..##############..",
+    ".################.",
+    ".################.",
+    ".################.",
+    "..................",
+]
+
+/// The lid turns around its left end.
+priv const LID_UP: [str; 7] = [
+    ".............####.",
+    ".........########.",
+    ".....############.",
+    ".############.....",
+    ".########.........",
+    ".####.............",
+    "..................",
+]
+
+priv const BOX: [str; 11] = [
+    "..##############..",
+    "..##############..",
+    "..###..####..###..",
+    "..###..####..###..",
+    "..###..####..###..",
+    "..##############..",
+    "..##############..",
+    "..##############..",
+    "..##############..",
+    "..###........###..",
+    "..................",
+]
+
+/// RGBA rows from the top, `pixels` wide and high. Each pixel of the drawing becomes a square of whole pixels.
+pub fn crate_bitmap(pixels: u64, open: bool) -> Vec<u8> requires pixels % CRATE_SIDE == 0 {
+    let out = Vec.filled<u8>(pixels * pixels * 4, 0)
+    let scale = pixels / CRATE_SIDE
+    for y in 0..pixels {
+        let at = y / scale
+        let row = if at >= LID_DOWN.len() { BOX[at - LID_DOWN.len()] } else if open { LID_UP[at] } else { LID_DOWN[at] }
+        for x in 0..pixels {
+            if row.byte(x / scale) == '#' { out[(y * pixels + x) * 4 + 3] = 255 }
+        }
+    }
+    out
+}

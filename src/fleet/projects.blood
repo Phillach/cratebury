@@ -1,0 +1,87 @@
+/// Finds the repository and the worktree of a folder with `git`.
+namespace fleet
+
+priv const PROJECT_CACHE_MS: i64 = 30_000
+priv const GIT_TIMEOUT_NS: u64 = 3_000_000_000
+/// How many `git` processes run at the same time.
+priv const GIT_WIDTH: u64 = 8
+
+@derive(Eq, Show)
+pub struct Checkout {
+    project_id: str,
+    project_name: str,
+    worktree: str,
+    branch: Option<str> = .None,
+    main: bool = true,
+    /// Whether the folder is in a repository that exists.
+    resolved: bool = false,
+}
+
+priv struct Lookup { at: i64, checkout: Checkout }
+
+pub struct Projects { home: str, known: std.Map<str, Lookup> }
+
+pub fn Projects.new(home: str) -> Projects { Projects { home: home.clone(), known: Map.new() } }
+
+/// The full path of a folder that can start with `~`.
+priv fn Projects.absolute(p: Projects, folder: str) -> str {
+    if folder.starts_with("~") { "${p.home}${folder[1..]}" } else { folder.clone() }
+}
+
+/// Looks up the folders that are not in the cache, all at the same time.
+pub fn Projects.load(mut p: Projects, folders: Vec<str>) needs { std.sys.Process, std.sys.Clock } {
+    let now = now_ms()
+    let missing: Vec<str> = []
+    for folder in folders {
+        let path = p.absolute(folder)
+        let fresh = if p.known.get_view(path) is .Some(hit) { now - hit.at < PROJECT_CACHE_MS } else { false }
+        if !fresh && !missing.contains(path) { missing.push(move path) }
+    }
+    if missing.is_empty() { return }
+    let roots = run_git(missing, ["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel"])
+    let branches = run_git(missing, ["branch", "--show-current"])
+    for i in 0..missing.len() {
+        let checkout = checkout_of(missing[i], roots[i], branches[i])
+        p.known.insert(missing[i].clone(), Lookup { at: now, checkout })
+    }
+}
+
+/// The answer of `git` for each folder, or an empty text where it fails.
+priv fn run_git(folders: Vec<str>, args: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+    let commands: Vec<std.sys.Command> = []
+    for folder in folders {
+        let all: Vec<str> = ["-C", folder.clone()]
+        for arg in args { all.push(arg.clone()) }
+        commands.push(std.sys.Command { args: all, timeout_ns: GIT_TIMEOUT_NS, ..std.sys.command("git") })
+    }
+    let outputs: Vec<std.sys.Output> = std.sys.run_batch(commands, GIT_WIDTH) ?? []
+    let answers: Vec<str> = []
+    for i in 0..folders.len() {
+        let ok = i < outputs.len() && outputs[i].status == std.sys.Exit.Code(0)
+        answers.push(if ok { outputs[i].stdout.trim() } else { "" })
+    }
+    answers
+}
+
+priv fn checkout_of(folder: str, answer: str, branch: str) -> Checkout {
+    let lines = answer.split("\n")
+    if lines.len() < 2 {
+        let name = base_name(folder)
+        return Checkout { project_id: "name:$name", project_name: name, worktree: folder.clone() }
+    }
+    let common = lines[0]
+    let root: str = if base_name(common) == ".git" { std.path.parent(common) ?? common.clone() } else { common.clone() }
+    Checkout {
+        project_name: base_name(root)
+        worktree: lines[1].clone()
+        branch: some_text(branch.clone())
+        main: lines[1] == root
+        resolved: true
+        project_id: root
+    }
+}
+
+pub fn Projects.find(p: Projects, folder: str) -> Option<Checkout> {
+    let .Some(hit) = p.known.get_view(p.absolute(folder)) else { return .None }
+    .Some(hit.checkout.clone())
+}

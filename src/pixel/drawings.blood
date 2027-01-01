@@ -1,0 +1,81 @@
+/// The parts of the village as separate pictures, for the website.
+namespace pixel
+
+priv const TILE: i32 = 128
+
+priv const NIGHT: f64 = 22.0
+
+/// Each picture with its name. The outdoor ones also have a picture for the night.
+pub fn drawings() -> Vec<(str, Picture)> {
+    let out: Vec<(str, Picture)> = []
+    for (name, p) in [("library", library()), ("workshop", workshop()), ("mill", mill_with_wheel()), ("post", post_office()), ("inn", inn())] {
+        let dark = at_night(p)
+        dark.light_windows(0, 0)
+        out.push((name.clone(), p.copied()))
+        out.push(("$name-night", move dark))
+    }
+    let blue = model.Livery { light: 0x7db7f2, body: 0x3f7fd0, dark: 0x28539a }
+    let orange = model.Livery { light: 0xffb765, body: 0xea8429, dark: 0xa8551a }
+    let others: Vec<(str, Picture)> = [("greenhouse", greenhouse()), ("grass", grass_tile()), ("road", road_tile()), ("walker", crowned(blue, .Work))]
+    for i in 0..3i32 {
+        others.push(("tree-$i", tree(i * 7 + 1, false)))
+        others.push(("pine-$i", tree(i * 7 + 1, true)))
+    }
+    for (name, p) in others {
+        out.push((name.clone(), p.copied()))
+        out.push(("$name-night", at_night(p)))
+    }
+    out.push(("mayor-ask", crowned(orange, .Ask)))
+    out.push(("mayor-done", crowned(orange, .Done)))
+    out
+}
+
+priv fn Picture.copied(p: Picture) -> Picture { Picture { w: p.w, h: p.h, px: p.px.clone() } }
+
+priv fn at_night(p: Picture) -> Picture {
+    let out = p.copied()
+    out.tint(NIGHT)
+    out
+}
+
+/// A crate with its crown.
+priv fn crowned(livery: model.Livery, look: Look) -> Picture {
+    let art = CrateArt.new(livery)
+    let body = art.look(look)
+    let p = Picture.new(16, body.h + 4)
+    p.draw(body, 0, 4)
+    p.draw(crown(), 4, 1)
+    p
+}
+
+priv fn mill_with_wheel() -> Picture {
+    let (house, turning) = (mill(), wheel(0))
+    let p = Picture.new(house.w + 24, house.h + 4)
+    p.draw(house, 0, 0)
+    p.draw(turning, p.w - turning.w, p.h - turning.h)
+    p
+}
+
+/// Grass that fits next to itself on all sides.
+priv fn grass_tile() -> Picture {
+    let p = Picture.new(TILE, TILE)
+    p.rect(0, 0, TILE, TILE, GRASS)
+    for j in 0..TILE / 8 {
+        for i in 0..TILE / 8 {
+            if (i + j) % 2 == 0 || hash(i, j, 1) > 0.55 { continue }
+            p.rect(i * 8 + 2, j * 8 + 3, 1, 2, BLADES)
+            p.rect(i * 8 + 4, j * 8 + 3, 1, 2, BLADES)
+            p.dot(i * 8 + 3, j * 8 + 4, BLADES)
+        }
+    }
+    p
+}
+
+/// A piece of a road from top to bottom, which fits above itself.
+priv fn road_tile() -> Picture {
+    let p = Picture.new(18, TILE)
+    p.rect(0, 0, 18, TILE, 0xc9964f)
+    p.rect(1, 0, 16, TILE, 0xf0d494)
+    for n in 0..14i32 { p.rect(2 + (hash(n, 1, 3) * 12.0).to_i32(), n * 9 + 3, 2, 1, 0xdcb570) }
+    p
+}

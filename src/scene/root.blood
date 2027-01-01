@@ -1,0 +1,26 @@
+/// The functions that `public/village.js` calls.
+namespace scene
+
+/// Starts the page. `config` is the JSON of `Config`.
+@export("village_open")
+pub fn village_open(config: [u8]) -> u64 needs { Page } {
+    std.hot.box_new<App>(App.new(std.text.from_utf8_lossy(config)))
+}
+
+@export("village_event")
+pub fn village_event(handle: u64, name: [u8], text: [u8], x: f64, y: f64, id: f64, flags: u32) needs { Page } {
+    let .Some(app) = std.hot.try_box_take<App>(handle) else { return }
+    app.event(std.text.from_utf8_lossy(name), std.text.from_utf8_lossy(text), x, y, id, flags)
+    let _ = std.hot.try_box_put<App>(handle, move app)
+}
+
+@export("village_frame")
+pub fn village_frame(handle: u64, now_ms: f64, wall_ms: f64, offset_min: f64) needs { Page } {
+    let .Some(app) = std.hot.try_box_take<App>(handle) else { return }
+    app.draw(now_ms, wall_ms.to_i64(), offset_min)
+    let _ = std.hot.try_box_put<App>(handle, move app)
+}
+
+/// The entry of the package. The build keeps all exports next to it.
+@export("village_root")
+pub fn root() {}

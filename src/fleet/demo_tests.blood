@@ -1,0 +1,40 @@
+namespace fleet
+
+test "the demo shows every status, and each agent has its mayor and worktree" {
+    let now: i64 = 1_767_225_600_000
+    let demo = Demo.new(now)
+    let s = demo.read(now)
+    assert s.mode == model.Mode.Demo && s.projects.len() == 3
+    for status in [model.Status.Running, .Asking, .Pending, .Succeeded] {
+        assert s.agents.any { a => a.status == status }
+    }
+    for member in s.agents {
+        let project = s.projects.find_index { p => p.id == member.project_id } ?? 99
+        assert project < 3 && s.projects[project].worktrees.any { w => Option.Some(w.path.clone()) == member.worktree }
+        if member.kind == model.Role.Agent {
+            assert s.agents.any { a => Option.Some(a.id.clone()) == member.parent_id && Option.Some(a.name.clone()) == member.parent_name }
+        }
+    }
+    assert s.agents.any { a => a.spawned_by == Option.Some("demo0") }
+}
+
+test "an agent thinks, works, reports, and is replaced by a new one" {
+    let now: i64 = 1_767_225_600_000
+    let demo = Demo.new(now)
+    let thought = false
+    let worked = false
+    let reported = false
+    let replaced = false
+    for second in 0..400 {
+        let s = demo.read(now + second.to_i64() * 1000)
+        for member in s.agents {
+            if member.kind == model.Role.Mayor { continue }
+            assert member.recent.len() <= 8
+            if member.status == model.Status.Running && member.thinking { thought = true }
+            if member.status == model.Status.Running && !member.thinking { worked = worked || member.current.is_some() }
+            if member.status == model.Status.Succeeded { reported = reported || member.handback.is_some() }
+            if member.id == "demo7-1" { replaced = replaced || member.status == model.Status.Running }
+        }
+    }
+    assert thought && worked && reported && replaced
+}

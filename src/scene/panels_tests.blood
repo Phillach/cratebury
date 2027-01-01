@@ -1,0 +1,306 @@
+namespace scene
+
+priv fn mayor(id: str, status: model.Status) -> model.Member {
+    model.Member { id: id.clone(), harness: .Claude, kind: .Mayor, agent_type: "mayor", name: "Boss $id", status, project_id: "p1", project_name: "One" }
+}
+
+priv fn agent(id: str, parent: str, status: model.Status) -> model.Member {
+    model.Member { kind: .Agent, agent_type: "code-scout", parent_id: .Some(parent.clone()), parent_name: .Some("Boss"), ..mayor(id, status) }
+}
+
+priv fn project(id: str, paths: Vec<str>) -> model.Project {
+    let worktrees = [model.Worktree { path: p.clone(), branch: .Some("branch of $p"), main: false } for p in paths]
+    model.Project { id: id.clone(), name: "name of $id", worktrees }
+}
+
+priv fn state(move projects: Vec<model.Project>, move agents: Vec<model.Member>) -> model.State {
+    model.State { mode: .Live, projects, agents }
+}
+
+priv fn town(s: model.State, focus: str, filter: Option<str>) -> Town {
+    let colors = model.SessionColors.new()
+    colors.update(s.agents)
+    Town.of(s, colors, focus, filter)
+}
+
+test "the focus is the current project, then the saved one, then the busiest" {
+    let quiet = mayor("a", .Pending)
+    let busy = model.Member { project_id: "p2", ..mayor("b", .Running) }
+    let s = state([project("p1", []), project("p2", [])], [quiet, busy])
+    assert choose_focus(s, .Some("p1"), .Some("name of p2")) == .Some("p1")
+    assert choose_focus(s, .Some("gone"), .Some("name of p1")) == .Some("p1")
+    assert choose_focus(s, .None, .Some("gone")) == .Some("p2")
+    assert choose_focus(state([], []), .None, .None).is_none()
+}
+
+test "an agent with a question makes its project the busiest" {
+    let asks = model.Member { project_id: "p2", ..mayor("b", .Asking) }
+    let s = state([project("p1", []), project("p2", [])], [mayor("a", .Running), asks])
+    assert choose_focus(s, .None, .None) == .Some("p2")
+}
+
+priv fn two_worktrees() -> model.State {
+    let a = model.Member { worktree: .Some("/x/late"), ..mayor("a", .Running) }
+    let b = model.Member { worktree: .Some("/x/first"), ..agent("b", "a", .Asking) }
+    state([project("p1", ["/x/first", "/x/late"]), project("p2", [])], [a, b])
+}
+
+test "worktrees keep the order of the project and a filter hides the others" {
+    let t = town(two_worktrees(), "p1", .Some("/x/first"))
+    assert t.groups[0].path == "/x/first" && t.groups[1].path == "/x/late"
+    assert t.people[0].flag == .Some(model.FLAG_COLORS[1]) && t.people[1].flag == .Some(model.FLAG_COLORS[0])
+    assert t.people[0].hidden && !t.people[1].hidden
+    assert !t.has("a") && t.has("b")
+    assert worktrees_html(t).contains("aria-pressed=\"true\"")
+    assert roster_html(t, .None, 0).contains("data-id=\"b\"") && !roster_html(t, .None, 0).contains("data-id=\"a\"")
+}
+
+test "a filter on a worktree that is gone is dropped" {
+    let t = town(two_worktrees(), "p1", .Some("/x/gone"))
+    assert t.filter.is_none()
+    assert t.has("a") && t.has("b")
+}
+
+test "one worktree needs no flags and no legend" {
+    let t = town(state([project("p1", [])], [mayor("a", .Running)]), "p1", .None)
+    assert t.people[0].flag.is_none()
+    assert worktrees_html(t).is_empty()
+}
+
+/// All the details of a crate, without the form.
+priv fn details(t: Town, id: str, busy: Option<str>) -> str {
+    let now: i64 = 60_000_000
+    "${details_head_html(t, id) ?? "missing"}${details_body_html(t, id, now, busy)}"
+}
+
+test "no value from outside can add markup" {
+    let evil = "<img src=x onerror='a'>\"&"
+    let step = model.Step { tool: "$evil", kind: .Read, detail: "$evil", at: .Some(1) }
+    let boss = model.Member {
+        name: "$evil", description: "$evil", activity: "$evil", project_name: "$evil", worktree: .Some("$evil"), branch: .Some("$evil"), model: .Some("$evil"), effort: .Some("$evil")
+        current: .Some(step.clone()), recent: [step.clone()]
+        rex: .Some(model.RexLink { session_id: "$evil", session_label: .Some("$evil"), block_id: "$evil" })
+        ..mayor(evil, .Running)
+    }
+    let helper = model.Member { agent_type: "$evil", parent_name: .Some("$evil"), handback: .Some("$evil"), is_main_worktree: false, ..agent("$evil 2", evil, .Succeeded) }
+    let s = state([model.Project { id: "p1", name: "$evil", worktrees: [] }, model.Project { id: "$evil", name: "$evil", worktrees: [] }], [boss, helper])
+    s.agents[1].worktree = .Some("$evil 3")
+    let t = town(s, "p1", .None)
+    let html = counts_html(t)
+    html.push(worktrees_html(t))
+    html.push(roster_html(t, .None, 0))
+    html.push(others_html(t))
+    html.push(details(t, evil, .None))
+    html.push(details(t, "$evil 2", .None))
+    let choices: Vec<model.Choice> = [model.Choice { label: "$evil", description: "$evil" }, model.Choice { label: "$evil (Recommended)" }]
+    let questions: Vec<model.Question> = [model.Question { title: "$evil", kind: kind, choices: choices.clone(), other: true } for kind in [model.Kind.One, .Many, .Text]]
+    for answerable in [true, false] {
+        let ask = model.Ask { id: "$evil", intro: "$evil", questions: questions.clone(), answerable }
+        html.push(answer_html(waiting(.Asking, .Some(ask), evil), 0))
+    }
+    html.push(answer_html(waiting(.Succeeded, .None, "**$evil**"), 0))
+    assert html.contains("&lt;img src=x onerror=&#39;a&#39;&gt;&quot;&amp;")
+    assert !html.contains("<img src=x") && !html.contains("onerror='") && !html.contains("missing")
+}
+
+priv fn details_for(status: model.Status) -> str {
+    let s = model.Member { handback: .Some("All  good"), started_at: .Some(0), finished_at: .Some(3_900_000), ..agent("b", "a", status) }
+    let boss = model.Member { rex: .Some(model.RexLink { session_id: "s", session_label: .None, block_id: "block:1" }), ..mayor("a", .Pending) }
+    details(town(state([project("p1", [])], [boss, s]), "p1", .None), "b", .Some("block:1"))
+}
+
+test "the details explain each status" {
+    let cases: [(model.Status, str); 5] = [
+        (.Running, "Getting started"), (.Asking, "stopped with a question for you"), (.Pending, "Resting. No activity"),
+        (.Succeeded, "finished and gave its report"), (.Failed, "stopped without a report"),
+    ]
+    for (status, text) in cases {
+        let html = details_for(status)
+        assert html.contains(text)
+        assert html.contains("<h3>Report</h3>") == (status != model.Status.Running)
+        assert html.contains("1 h 5 min")
+        assert html.contains("data-pane=\"block:1\" aria-busy=\"true\"")
+        assert html.contains("data-select=\"a\"")
+    }
+}
+
+/// A main session in Rex.
+priv fn waiting(status: model.Status, move ask: Option<model.Ask>, message: str) -> Person {
+    let rex = model.RexLink { session_id: "s", session_label: .None, block_id: "block:1" }
+    Person { member: model.Member { rex: .Some(rex), ask, handback: .Some(message.clone()), ..mayor("a", status) }, livery: model.PLAIN }
+}
+
+priv fn export_ask(answerable: bool) -> model.Ask {
+    model.Ask {
+        id: "call-1", intro: "Two things.", answerable
+        questions: [
+            model.Question {
+                title: "Which format?", kind: .One, other: true
+                choices: [model.Choice { label: "PDF (Recommended)", description: "For print", chosen: true }, model.Choice { label: "Text" }]
+            }
+            model.Question { title: "Which parts?", kind: .Many, choices: [model.Choice { label: "Steps" }] }
+            model.Question { title: "Which title?", kind: .Text }
+        ]
+    }
+}
+
+test "the form names each field by its question and its option" {
+    let html = answer_html(waiting(.Asking, .Some(export_ask(true)), ""), 3)
+    for part in [
+        "data-round=\"3\"", "name=\"ask\" value=\"call-1\"", "type=\"radio\" name=\"q0\" value=\"0\" checked", "type=\"radio\" name=\"q0\" value=\"1\" />"
+        "type=\"radio\" name=\"q0\" value=\"other\"", "name=\"q0-text\"", "type=\"checkbox\" name=\"q1\" value=\"0\" />", "name=\"q2-text\"", ">Send answer</button>"
+        "PDF <span class=\"tag\">Recommended</span>",
+    ] {
+        assert html.contains(part)
+    }
+    assert !html.contains("q1-text") && !html.contains("(Recommended)")
+}
+
+test "a question for the terminal shows its options without a way to send" {
+    let html = answer_html(waiting(.Asking, .Some(export_ask(false)), ""), 0)
+    for text in ["Two things.", "Which format?", "For print", "Steps", "Which title?", "This form only works in the terminal."] { assert html.contains(text) }
+    for field in ["<button", "<input", "<textarea", "<fieldset"] { assert !html.contains(field) }
+}
+
+test "a permission has no fields" {
+    let html = answer_html(waiting(.Asking, .None, "Old message"), 0)
+    assert html.contains("This one needs you in the terminal.") && !html.contains("Old message")
+    for field in ["<button", "<input", "<textarea"] { assert !html.contains(field) }
+}
+
+test "a session that waits shows its last message and a reply box" {
+    for status in [model.Status.Succeeded, .Pending, .Failed] {
+        let html = answer_html(waiting(status, .None, "## Result\n**Done** with `app.css`.\n\n```sh\nnpm test\n```\n#31 is next"), 0)
+        assert html.contains(">Result\nDone with app.css.\n\nnpm test\n#31 is next</div>")
+        assert html.contains("name=\"reply\"") && html.contains(">Send</button>")
+    }
+}
+
+test "only a main session in Rex that does not work has a form" {
+    assert answer_html(waiting(.Running, .None, "x"), 0).is_empty()
+    let alone = waiting(.Succeeded, .None, "x")
+    alone.member.rex = .None
+    assert answer_html(alone, 0).is_empty()
+    let helper = waiting(.Asking, .Some(export_ask(true)), "x")
+    helper.member.kind = .Agent
+    assert answer_html(helper, 0).is_empty()
+}
+
+test "the form stays the same while time and steps go on" {
+    let p = waiting(.Asking, .Some(export_ask(true)), "x")
+    let before = answer_html(p, 1)
+    p.member.updated_at = .Some(99_000_000)
+    p.member.started_at = .Some(1)
+    p.member.activity = "Something new"
+    p.member.recent = [model.Step { tool: "Read", kind: .Read, detail: "Reads", at: .Some(5) }]
+    assert answer_html(p, 1) == before && answer_html(p, 2) != before
+}
+
+test "the pane button gives its color to the send button" {
+    let quiet = "button button-quiet pane-button"
+    for (status, ask, is_quiet) in [
+        (model.Status.Succeeded, Option<model.Ask>.None, true), (.Asking, .Some(export_ask(true)), true), (.Asking, .Some(export_ask(false)), false)
+        (.Asking, .None, false), (.Running, .None, false),
+    ] {
+        let p = waiting(status, ask.clone(), "x")
+        let t = town(state([project("p1", [])], [p.member.clone()]), "p1", .None)
+        assert details(t, "a", .None).contains(quiet) == is_quiet
+    }
+}
+
+test "a main session lists its agents, the newest finished one first" {
+    let old = model.Member { finished_at: .Some(1), handback: .Some("first\n report"), ..agent("x1", "a", .Succeeded) }
+    let new = model.Member { finished_at: .Some(2), ..agent("x2", "a", .Failed) }
+    let t = town(state([project("p1", [])], [mayor("a", .Succeeded), old, new, agent("x3", "a", .Running)]), "p1", .None)
+    let html = details(t, "a", .None)
+    assert html.contains("Your turn") && html.contains("This session does not run in Rex.")
+    let work = html.find("data-select=\"x3\"")?
+    let newest = html.find("data-select=\"x2\"")?
+    let oldest = html.find("data-select=\"x1\"")?
+    assert work < newest && newest < oldest
+    assert html.contains("first report") && html.contains("Stopped without a report")
+    assert details_head_html(t, "gone").is_none() && details_body_html(t, "gone", 0, .None).is_empty()
+}
+
+test "the roster keeps agents below their session, and sessions that need the user come first" {
+    let t = town(state([project("p1", [])], [
+        mayor("sleeps", .Pending), mayor("works", .Running), agent("done", "works", .Succeeded), agent("busy", "works", .Running)
+        mayor("waits", .Pending), agent("asks", "waits", .Asking), agent("alone", "gone", .Running)
+    ]), "p1", .None)
+    let order = [(t.people[r.person].member.id.clone(), r.nested) for r in t.rows()]
+    assert order == [
+        ("waits", false), ("asks", true), ("works", false), ("busy", true), ("done", true), ("alone", false), ("sleeps", false),
+    ]
+    let html = roster_html(t, .Some("busy"), 0)
+    assert html.contains("roster-item is-nested\" data-id=\"busy\" aria-pressed=\"true\"")
+    assert html.contains("roster-item\" data-id=\"works\" aria-pressed=\"false\"")
+}
+
+test "agents stay in the list when a filter hides their session" {
+    let t = town(two_worktrees(), "p1", .Some("/x/first"))
+    assert t.rows() == [Row { person: 1, nested: false }]
+}
+
+test "a session and its agents share a color" {
+    let t = town(state([project("p1", [])], [mayor("a", .Running), agent("b", "a", .Running), mayor("c", .Running)]), "p1", .None)
+    assert t.people[0].livery == t.people[1].livery && t.people[0].livery != t.people[2].livery
+}
+
+test "the details show the whole task only when the title cuts it" {
+    let long = "Write the specification for the export of the yearly plan as a PDF file"
+    let t = town(state([project("p1", [])], [
+        model.Member { description: long.clone(), ..mayor("a", .Running) }, model.Member { description: "Fix the tests", ..agent("b", "a", .Running) }
+    ]), "p1", .None)
+    assert details(t, "a", .None).contains("<p class=\"task\">$long</p>")
+    let short = details(t, "b", .None)
+    assert short.contains("<h2>Fix the tests</h2>") && !short.contains("class=\"task\"")
+}
+
+test "model names and long paths are short" {
+    assert model_name("claude-opus-4-5-20251101") == "Claude Opus 4.5"
+    assert model_name("openai/gpt-x") == "gpt-x"
+    assert model_name("claude-next") == "claude-next"
+    assert short_path("/a/b") == "/a/b"
+    assert short_path("/a/b/c/d/e") == "…/c/d/e"
+}
+
+test "a hostile time does not stop the page" {
+    assert duration(.Some(std.i64.MIN), std.i64.MAX).contains(" h ")
+    assert duration(.Some(std.i64.MAX), std.i64.MIN) == "Less than 1 min"
+}
+
+/// The top bar when one agent of another project has this status.
+priv fn bar(status: model.Status) -> str {
+    let other = model.Member { project_id: "p2", ..mayor("b", status) }
+    others_html(town(state([project("p1", []), project("p2", [])], [mayor("a", .Asking), other]), "p1", .None))
+}
+
+test "only another project with a question gets an exclamation mark" {
+    assert bar(.Asking).contains(icon(.Alert)) && bar(.Asking).contains("needs you")
+    for status in [model.Status.Running, .Pending, .Succeeded, .Failed] { assert !bar(status).contains("<svg") }
+}
+
+test "the fields of a form become the answers in the order of the questions" {
+    let ask = model.Ask {
+        id: "a"
+        questions: [model.Question { title: "1", kind: .One }, model.Question { title: "2", kind: .Many }, model.Question { title: "3", kind: .Text }, model.Question { title: "4", kind: .One }]
+    }
+    let fields: Vec<(str, str)> = [("ask", "a"), ("q0", "1"), ("q0-text", "left over"), ("q1", "0"), ("q1", "other"), ("q1-text", " mine "), ("q2-text", "note")]
+    assert answers_of(ask, fields) == [model.Answer { picks: [1] }, model.Answer { picks: [0], text: "mine" }, model.Answer { text: "note" }, model.Answer {}]
+}
+
+test "the user hears about a selected crate only when it left the fleet" {
+    let s = two_worktrees()
+    let t = town(s, "p1", .None)
+    assert title_of_left(t, s, .Some("a")).is_none() && title_of_left(t, state([], []), .None).is_none()
+    assert title_of_left(t, state([], []), .Some("a")) == .Some("Boss a")
+}
+
+test "a card has yes and no, and its note goes along without a pick" {
+    let card = model.Question { title: "Fix <it>?", detail: "a <b>", kind: .Card, choices: [model.Choice { label: "Fix" }, model.Choice { label: "Ignore" }] }
+    let ask = model.Ask { id: "a", questions: [card.clone(), card.clone(), card.clone()] }
+    let m = model.Member { ask: .Some(ask.clone()), rex: .Some(model.RexLink { session_id: "s", session_label: .None, block_id: "block:1" }), ..mayor("a", .Asking) }
+    let html = answer_html(Person { member: m, livery: model.PLAIN }, 0)
+    assert html.contains("Fix &lt;it&gt;?") && html.contains("a &lt;b&gt;") && !html.contains("<it>") && html.contains("type=\"submit\"")
+    assert answers_of(ask, [("q0", "1"), ("q0-text", ""), ("q1-text", " later ")]) == [model.Answer { picks: [1] }, model.Answer { text: "later" }, model.Answer {}]
+}

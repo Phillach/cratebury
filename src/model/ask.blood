@@ -1,0 +1,58 @@
+/// A question of an agent that the user can answer in the village.
+namespace model
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Kind {
+    /// One of the options.
+    One,
+    /// Any number of the options.
+    Many,
+    /// A line of text.
+    Text,
+    /// Yes or no, which are the two choices. Without a pick it is skipped, and its text is a note.
+    Card,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Choice {
+    pub label: str,
+    pub description: str = "",
+    /// Whether it is chosen at first, because the agent recommends it.
+    pub chosen: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Question {
+    pub title: str,
+    /// More about it.
+    pub detail: str = "",
+    pub kind: Kind,
+    pub choices: Vec<Choice> = [],
+    /// Whether the user can write something else than the options.
+    pub other: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Ask {
+    /// The ID of the tool call.
+    pub id: str,
+    /// What the agent says before its questions.
+    pub intro: str = "",
+    /// What it says after them.
+    pub outro: str = "",
+    pub questions: Vec<Question>,
+    /// Whether the village can send the answer. Otherwise it only shows the question.
+    pub answerable: bool = true,
+    /// Whether this is only the question on the screen now, and others can follow after its answer.
+    pub step: bool = false,
+}
+
+/// The answer to one question. Without a pick and a text, the question stays open.
+@derive(Eq, Show, std.Json)
+pub struct Answer {
+    /// The indexes of the chosen options.
+    pub picks: Vec<u64> = [],
+    /// What the user wrote, for a `Text` question or as another option.
+    pub text: str = "",
+}

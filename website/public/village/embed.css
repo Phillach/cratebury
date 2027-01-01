@@ -1,0 +1,70 @@
+/* The website has its own header and text box, so here the village shows only its labels and the panel of a crate. */
+.hud-top,
+.left-stack,
+.talk {
+  display: none !important;
+}
+
+:root {
+  --header-top: 15px;
+}
+
+/* The trees and the button of the website cover the lower edge. */
+.details {
+  max-height: calc(100vh - var(--below-header) - 126px) !important;
+}
+
+.toast {
+  top: auto !important;
+  right: 411px !important;
+  bottom: 126px !important;
+  left: auto !important;
+  min-height: 0 !important;
+}
+
+@media (max-width: 900px) {
+  .details {
+    top: auto !important;
+    bottom: 156px !important;
+    max-height: 300px !important;
+  }
+
+  .toast {
+    right: 12px !important;
+    bottom: 144px !important;
+    left: 12px !important;
+  }
+}
+
+/* The night of the website. The labels in the village stay as they are, like in the app. */
+[data-night] {
+  color-scheme: dark;
+}
+
+[data-night] :is(.details, .toast) {
+  --paper: #243049;
+  --tint: #303e5c;
+  --shade: #18213a;
+  --muted: #b3bdd0;
+  --straw-light: #5a4d2b;
+  box-shadow: 0 0 0 3px #55658c, 0 -3px 0 3px #0d1520, 0 3px 0 3px #0d1520, -3px 0 0 3px #0d1520, 3px 0 0 3px #0d1520;
+  color: #f4efd8;
+}
+
+/* Dark words on yellow, and a light cross. */
+[data-night] .details .tag {
+  color: #1b2a33;
+}
+
+[data-night] .details .close svg {
+  filter: invert(1);
+}
+
+[data-night] .details textarea {
+  background: #18213a;
+  color: #f4efd8;
+}
+
+[data-night] .details .button-quiet {
+  color: #f4efd8;
+}

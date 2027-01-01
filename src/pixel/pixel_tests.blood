@@ -1,0 +1,223 @@
+namespace pixel
+
+priv fn mayor(id: str, status: model.Status) -> model.Member {
+    model.Member { id: id.clone(), harness: .Claude, kind: .Mayor, agent_type: "mayor", status }
+}
+
+priv fn agent(id: str, parent: str, status: model.Status) -> model.Member {
+    model.Member { kind: .Agent, parent_id: .Some(parent.clone()), ..mayor(id, status) }
+}
+
+priv fn doing(move m: model.Member, kind: model.Activity) -> model.Member {
+    m.current = .Some(model.Step { tool: "x", kind, detail: "x", at: .None })
+    m
+}
+
+priv fn show(mut v: Village, members: Vec<model.Member>, at_once: bool) {
+    v.sync([Actor { member: m.clone(), livery: model.PLAIN, flag: .None, hidden: false } for m in members], at_once)
+}
+
+/// Plays the village in steps of a thirtieth of a second.
+priv fn play(mut v: Village, seconds: f64) {
+    for _ in 0..(seconds * 30.0).to_u64() { v.update(1.0 / 30.0) }
+}
+
+test "a crate can go between any two spots when all others are taken" {
+    let g = Village.new().land.ground
+    let spots = all_slots()
+    for p in g.spare { spots.push(p) }
+    assert spots.len() > 44
+    let wrong: Vec<str> = []
+    for a in 0..spots.len() {
+        if !g.is_open(spots[a]) { wrong.push("${spots[a]} is closed") }
+        for b in 0..a { if bodies_touch(spots[a], spots[b]) { wrong.push("${spots[a]} touches ${spots[b]}") } }
+        // From the south gate of the square to the spot, and back.
+        let others = [spots[i] for i in 0..spots.len() if i != a]
+        let gate = pt(280.0, 236.0)
+        for (from, to) in [(gate, spots[a]), (spots[a], gate)] {
+            let way = g.route(from, to, others)
+            if way[way.len() - 1] != to { wrong.push("${to.x},${to.y}:${way[way.len() - 1].x},${way[way.len() - 1].y}") }
+            for i in 1..way.len() { assert way[i].x == way[i - 1].x || way[i].y == way[i - 1].y }
+        }
+    }
+    assert std.text.join(wrong, "; ") == ""
+}
+
+/// Whether two crates are in the same place now.
+priv fn overlap(v: Village) -> bool {
+    let bodies = v.crew.bodies(.None)
+    for a in 0..bodies.len() {
+        for b in 0..a { if bodies_touch(bodies[a], bodies[b]) { return true } }
+    }
+    false
+}
+
+test "two crates that meet on a road walk around each other" {
+    let v = Village.new()
+    show(mut v, [doing(mayor("a", .Running), .Shell), mayor("b", .Pending)], true)
+    show(mut v, [mayor("a", .Pending), doing(mayor("b", .Running), .Shell)], false)
+    for _ in 0..600u64 {
+        v.update(1.0 / 30.0)
+        assert !overlap(v)
+    }
+    assert v.crew.is_busy(.Mill) && v.crew.crates[0].spot == .Some(v.crew.crates[0].at) && v.crew.crates[0].place == .Some(.Inn)
+}
+
+test "a busy village never has two crates in one place, and everyone arrives" {
+    let v = Village.new()
+    let kinds: [model.Activity; 7] = [.Read, .Edit, .Test, .Shell, .Git, .Web, .Think]
+    let states: [model.Status; 10] = [.Running, .Running, .Running, .Running, .Running, .Running, .Asking, .Pending, .Succeeded, .Succeeded]
+    let members: Vec<model.Member> = []
+    for round in 0..60i32 {
+        members.clear()
+        for i in 0..24i32 {
+            let roll = hash(i, round / (1 + i % 3), 21)
+            let boss = i < 4
+            let status = states[(roll * 10.0).to_u64()]
+            let m = if boss { mayor("m$i", status) } else { agent("a$i", "m${i % 4}", status) }
+            members.push(doing(move m, kinds[(hash(i, round, 22) * 7.0).to_u64()]))
+        }
+        show(mut v, members, round == 0)
+        for _ in 0..240u64 {
+            v.update(1.0 / 30.0)
+            assert !overlap(v)
+        }
+    }
+    for _ in 0..3600u64 {
+        v.update(1.0 / 30.0)
+        assert !overlap(v)
+    }
+    let lost = ["${k.actor.member.id} ${k.actor.member.status} at ${k.at} spot ${k.spot} way ${k.way.len()} returning ${k.returning}" for k in v.crew.crates if k.spot != .Some(k.at)]
+    assert std.text.join(lost, "; ") == ""
+}
+
+test "a crate walks to the place of its work" {
+    let v = Village.new()
+    show(mut v, [mayor("a", .Running)], true)
+    assert v.position_of("a") == .Some(door(.Plaza))
+    show(mut v, [doing(mayor("a", .Running), .Shell)], false)
+    assert !v.crew.is_busy(.Mill)
+    play(mut v, 20.0)
+    assert v.position_of("a") == .Some(door(.Mill)) && v.crew.is_busy(.Mill)
+}
+
+test "the millwheel turns only while a crate works there" {
+    let v = Village.new()
+    show(mut v, [mayor("a", .Running)], true)
+    show(mut v, [doing(mayor("a", .Running), .Shell)], false)
+    play(mut v, 1.0)
+    assert v.mill.turn == 0.0
+    play(mut v, 20.0)
+    assert v.mill.speed == 1.0 && v.mill.turn > 48.0
+    show(mut v, [mayor("a", .Pending)], false)
+    play(mut v, 3.0)
+    let turn = v.mill.turn
+    play(mut v, 3.0)
+    assert v.mill.speed == 0.0 && v.mill.turn == turn
+}
+
+test "an agent jumps out of its session, and back into it when it is done" {
+    let v = Village.new()
+    show(mut v, [mayor("a", .Running)], true)
+    show(mut v, [mayor("a", .Running), agent("b", "a", .Running)], false)
+    assert v.pick(door(.Plaza)) == .Some("a")
+    play(mut v, 0.6)
+    assert v.crew.crates[1].jump.is_some()
+    play(mut v, 2.0)
+    assert v.crew.crates[1].jump.is_none() && v.position_of("b") != v.position_of("a")
+    show(mut v, [mayor("a", .Running), agent("b", "a", .Succeeded)], false)
+    assert !v.take_changed()
+    play(mut v, 12.0)
+    assert v.is_absorbed("b") && v.take_changed() && v.position_of("b").is_none()
+    // It wakes up again and jumps out once more.
+    show(mut v, [mayor("a", .Running), agent("b", "a", .Running)], false)
+    assert !v.is_absorbed("b") && v.position_of("b").is_some()
+}
+
+test "the lid is open only while another crate jumps out or in, also in the middle of a walk" {
+    let v = Village.new()
+    show(mut v, [mayor("a", .Running)], true)
+    show(mut v, [doing(mayor("a", .Running), .Git)], false)
+    play(mut v, 2.0)
+    assert v.crew.crates[0].is_walking() && v.crew.crates[0].lid(v.crew.now).is_none()
+    show(mut v, [doing(mayor("a", .Running), .Git), agent("b", "a", .Running)], false)
+    play(mut v, 0.5)
+    assert v.crew.crates[0].lid(v.crew.now) == .Some(.Wide)
+    play(mut v, 2.0)
+    assert v.crew.crates[0].lid(v.crew.now).is_none()
+    show(mut v, [doing(mayor("a", .Running), .Git), agent("b", "a", .Succeeded)], false)
+    let opened = false
+    for _ in 0..1800u64 {
+        v.update(1.0 / 30.0)
+        if v.crew.crates[0].lid(v.crew.now) == .Some(.Wide) { opened = true }
+    }
+    assert opened && v.is_absorbed("b") && v.crew.crates[0].lid(v.crew.now).is_none()
+}
+
+test "an agent comes home from far away, also when its session walks away meanwhile" {
+    let v = Village.new()
+    show(mut v, [mayor("a", .Running), doing(agent("b", "a", .Running), .Git)], true)
+    show(mut v, [doing(mayor("a", .Running), .Read), agent("b", "a", .Succeeded)], false)
+    play(mut v, 60.0)
+    assert v.is_absorbed("b") && v.position_of("a") == .Some(door(.Library))
+}
+
+test "an agent that leaves the fleet on its way home still gets there" {
+    let v = Village.new()
+    show(mut v, [mayor("a", .Running), doing(agent("b", "a", .Running), .Git)], true)
+    show(mut v, [mayor("a", .Running), agent("b", "a", .Succeeded)], false)
+    play(mut v, 4.0)
+    show(mut v, [mayor("a", .Running)], false)
+    assert v.position_of("b").is_some()
+    play(mut v, 40.0)
+    assert v.position_of("b").is_none()
+}
+
+test "crates that leave free their spot, and a finished agent without a session stays a while" {
+    let v = Village.new()
+    show(mut v, [mayor("a", .Running), mayor("b", .Running)], true)
+    show(mut v, [mayor("b", .Running)], false)
+    play(mut v, 1.0)
+    assert v.position_of("a").is_none() && v.crew.crates.len() == 1
+    show(mut v, [mayor("b", .Running), agent("c", "gone", .Succeeded)], false)
+    play(mut v, 30.0)
+    assert v.position_of("c") == .Some(door(.Plaza))
+    play(mut v, 300.0)
+    assert v.position_of("c").is_none() && v.is_absorbed("c")
+}
+
+test "two agents that finish together both come home" {
+    let v = Village.new()
+    show(mut v, [mayor("a", .Running), doing(agent("b", "a", .Running), .Read), doing(agent("c", "a", .Running), .Read), doing(agent("d", "a", .Running), .Test)], true)
+    show(mut v, [mayor("a", .Running), agent("b", "a", .Succeeded), agent("c", "a", .Succeeded), agent("d", "a", .Succeeded)], false)
+    play(mut v, 90.0)
+    assert v.is_absorbed("b") && v.is_absorbed("c") && v.is_absorbed("d")
+}
+
+test "hidden crates cannot be picked" {
+    let v = Village.new()
+    v.sync([Actor { member: mayor("a", .Asking), livery: model.PLAIN, flag: .None, hidden: true }], true)
+    assert v.pick(door(.Board)).is_none() && v.asking().is_empty()
+}
+
+test "the view is filled at any place and size, by day and by night" {
+    let v = Village.new()
+    show(mut v, [mayor("a", .Asking), mayor("b", .Failed), mayor("c", .Pending), mayor("d", .Succeeded)], true)
+    for (w, h, x, y) in [(480i32, 300i32, 100i32, 0i32), (1400, 900, -500, -400), (7, 5, 2000, 2000)] {
+        for hour in [0.0f64, 6.9, 13.0, 19.0, 24.0] {
+            let p = Picture.new(w, h)
+            v.paint(mut p, x, y, hour, .Some("a"))
+            for px in p.px { assert px >> 24 == 255 }
+        }
+    }
+    let p = Picture.new(9, 4)
+    p.curtain(1.0)
+    for px in p.px { assert px == paint(model.INK) }
+}
+
+test "the portrait is a closed picture in the colors of the session" {
+    let svg = portrait(model.PLAIN, .Running, true)
+    assert svg.starts_with("<svg") && svg.ends_with("</svg>")
+    assert svg.contains("#87959a") && svg.contains("#ffd548")
+    assert portrait(model.PLAIN, .Asking, false) != portrait(model.PLAIN, .Failed, false)
+}

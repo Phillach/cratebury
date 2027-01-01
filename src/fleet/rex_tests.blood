@@ -1,0 +1,238 @@
+namespace fleet
+
+priv fn open_ids(rex: Rex) -> str needs { std.sys.Process, std.sys.Clock } {
+    let ids: Vec<str> = []
+    for pane in rex.panes().panes { ids.push(pane.block_id.clone()) }
+    std.text.join(ids, " ")
+}
+
+priv const ALL: str = "block:1001 block:1002 block:1003"
+
+test "a success at time zero is cached for two seconds, and Rex gets the script" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_rex { dir, rex =>
+            assert open_ids(rex) == ALL
+            assert rex.panes().read
+            write_file("$dir/snapshot.out", "[]")
+            step(1999)
+            assert open_ids(rex) == ALL
+            assert calls(dir, "help") == 1 && calls(dir, "snapshot") == 1
+            assert read_file("$dir/input") == REX_SNAPSHOT
+            assert read_file("$dir/log").contains("snapshot --autostart=false do - --json\n")
+            step(1)
+            assert open_ids(rex) == ""
+            assert calls(dir, "snapshot") == 2
+            assert rex.panes().read
+        }
+    }
+}
+
+test "the pane that started the village does not reach Rex" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("REX_SESSION", "old")
+        std.sys.Env.Test.set("REX_BLOCK", "old")
+        std.sys.Env.Test.set("HOME", "/home/me")
+        let env = rex_env()
+        assert env.contains("HOME=/home/me")
+        for entry in env { assert !entry.starts_with("REX_") }
+    }
+}
+
+test "a missing Rex is tried again after two seconds, and a found Rex stays found" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_rex { dir, rex =>
+            write_file("$dir/help.fail", "not available")
+            assert open_ids(rex) == "" && !rex.panes().read
+            assert calls(dir, "help") == 1 && calls(dir, "snapshot") == 0
+            remove_file("$dir/help.fail")
+            step(1999)
+            assert open_ids(rex) == "" && calls(dir, "help") == 1
+            step(1)
+            assert open_ids(rex) == ALL && rex.panes().read
+            write_file("$dir/help.fail", "must not run again")
+            step(2000)
+            assert open_ids(rex) == ALL
+            assert calls(dir, "help") == 2 && calls(dir, "snapshot") == 2
+        }
+    }
+}
+
+test "no rex program at all is not an error" {
+    provide { Real, std.sys.Clock.Test } {
+        let rex = Rex.new("/nonexistent/rex", "/nonexistent/open", [])
+        defer rex.close()
+        assert open_ids(rex) == "" && !rex.panes().read
+    }
+}
+
+test "failures keep the panes until exactly ten seconds after the last success" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_rex { dir, rex =>
+            assert open_ids(rex) == ALL
+            write_file("$dir/snapshot.fail", "offline")
+            for _ in 0..4 {
+                step(2000)
+                assert open_ids(rex) == ALL
+            }
+            step(1999)
+            assert open_ids(rex) == ALL && calls(dir, "snapshot") == 5
+            step(1)
+            assert open_ids(rex) == "" && calls(dir, "snapshot") == 6
+            assert rex.panes().read
+            remove_file("$dir/snapshot.fail")
+            write_file("$dir/snapshot.out", ONE_PANE)
+            step(1999)
+            assert open_ids(rex) == "" && calls(dir, "snapshot") == 6
+            step(1)
+            assert open_ids(rex) == "block:1001"
+        }
+    }
+}
+
+test "callers that wait for a snapshot share it, and its time is the time when it completes" {
+    provide { Real, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        assert with_rex { dir, rex =>
+            write_file("$dir/hold", "")
+            scope {
+                let first = fork { open_ids(rex) }
+                while calls(dir, "help") == 0 { pause() }
+                let second = fork { open_ids(rex) }
+                // The second caller must be waiting before the first one gets its answer.
+                for _ in 0..10 { pause() }
+                step(5000)
+                remove_file("$dir/hold")
+                assert first.join_ok() == ALL
+                assert second.join_ok() == ALL
+            }
+            assert calls(dir, "help") == 1 && calls(dir, "snapshot") == 1
+            write_file("$dir/snapshot.fail", "offline")
+            step(9999)
+            assert open_ids(rex) == ALL
+            step(1)
+            assert open_ids(rex) == ""
+        }
+    }
+}
+
+test "an answer that is not a list does not count as a success" {
+    for output in ["not json", "null", "false", "0", "\"panes\"", "{\"panes\":[]}", "{\"length\":0}"] {
+        provide { Real, std.sys.Clock.Test } {
+            assert with_rex { dir, rex =>
+                write_file("$dir/snapshot.out", output)
+                assert open_ids(rex) == "" && !rex.panes().read
+                write_file("$dir/snapshot.out", PANES)
+                step(2000)
+                assert open_ids(rex) == ALL
+                write_file("$dir/snapshot.out", output)
+                step(9999)
+                assert open_ids(rex) == ALL
+                step(1)
+                assert open_ids(rex) == ""
+            }
+        }
+    }
+}
+
+test "an empty answer clears the panes at once, also as the empty object of Lua" {
+    for output in ["{}", "[]"] {
+        provide { Real, std.sys.Clock.Test } {
+            assert with_rex { dir, rex =>
+                assert open_ids(rex) == ALL
+                write_file("$dir/snapshot.out", output)
+                step(2000)
+                assert open_ids(rex) == "" && rex.panes().read
+                write_file("$dir/snapshot.fail", "offline")
+                step(2000)
+                assert open_ids(rex) == "" && rex.panes().read
+            }
+        }
+    }
+}
+
+priv fn log_after(dir: str, key: str) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for line in std.text.lines(read_file("$dir/log")) {
+        if line.starts_with("help ") || line.starts_with("snapshot ") { continue }
+        out.push(if key.is_empty() { line.clone() } else { line.split(" ")[0].clone() })
+    }
+    std.text.join(out, if key.is_empty() { "\n" } else { " " })
+}
+
+test "focus selects the session, focuses the pane and opens Rex" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_rex { dir, rex =>
+            assert rex.focus("block:1001") == Focus.Done { switched: true, hint: .None }
+            assert log_after(dir, "") == """
+                client api call client.list
+                select -C test-client do session.select session_id=session:1001 window_id=window:1001
+                focus api call session.focus_block {"session_id":"session:1001","block_id":"block:1001"}
+                """
+            assert read_file("$dir/opened") == "-b com.superlogical.rex\n"
+        }
+    }
+}
+
+test "focus refuses a pane that is not open, without a command" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_rex { dir, rex =>
+            let closed = Focus.Failed { error: "This session is closed, so there is no pane to go to." }
+            assert rex.focus("block:9") == closed
+            write_file("$dir/snapshot.fail", "offline")
+            step(10_000)
+            assert rex.focus("block:1001") == closed
+            assert log_after(dir, "") == "" && read_file("$dir/opened").is_empty()
+        }
+    }
+}
+
+test "focus tells in plain words that a session was closed a moment ago" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_rex { dir, rex =>
+            for key in ["select", "focus"] {
+                write_file("$dir/$key.fail", "Error: session session:1001 not found (status=404 code=session_not_found)\n")
+                assert rex.focus("block:1001") == Focus.Failed { error: CLOSED }
+                remove_file("$dir/$key.fail")
+            }
+            assert read_file("$dir/opened").is_empty()
+        }
+    }
+}
+
+test "focus reports an error of Rex and does not open the app" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_rex { dir, rex =>
+            write_file("$dir/focus.fail", "focus denied\n")
+            assert rex.focus("block:1001") == Focus.Failed { error: "focus denied" }
+            assert read_file("$dir/opened").is_empty()
+        }
+    }
+}
+
+test "focus works without a connected app" {
+    provide { Real, std.sys.Clock.Test } {
+        assert with_rex { dir, rex =>
+            write_file("$dir/client.out", r#"{"clients":[{"client_id":"a","info":{"kind":"cli"},"connection_state":"connected"},{"client_id":"b","info":{"kind":"app"},"connection_state":"disconnected"}]}"#)
+            assert rex.focus("block:1001") == Focus.Done { switched: false, hint: .None }
+            assert log_after(dir, "keys") == "client focus"
+        }
+    }
+}
+
+test "focus says what to do when it cannot switch the session" {
+    let remote = "Turn on Remote Control in the Rex settings (General) so the village can open the session \"Pi project\"."
+    let other = "Open the Rex session \"Pi project\" to see the pane."
+    for (stage, error, hint) in [
+        ("client", "Remote Control is disabled", remote.clone())
+        ("client", "request failed", other.clone())
+        ("select", "remote control is off", remote.clone())
+        ("select", "request failed", other.clone())
+    ] {
+        provide { Real, std.sys.Clock.Test } {
+            assert with_rex { dir, rex =>
+                write_file("$dir/$stage.fail", error)
+                assert rex.focus("block:1001") == Focus.Done { switched: false, hint: .Some(hint.clone()) }
+                assert log_after(dir, "keys").ends_with("focus") && !read_file("$dir/opened").is_empty()
+            }
+        }
+    }
+}

@@ -1,0 +1,120 @@
+/// Small helpers for text and for JSON from other programs, where any field can be missing or have
+/// another type.
+namespace fleet
+
+priv fn is_space(c: u32) -> bool {
+    match c {
+        9 | 10 | 11 | 12 | 13 | 32 | 0xa0 | 0x1680 | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff => true
+        _ => c >= 0x2000 && c <= 0x200a
+    }
+}
+
+/// Every run of whitespace becomes one space.
+priv fn collapse(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let gap = false
+    for c in text.chars() {
+        if is_space(c) {
+            gap = true
+            continue
+        }
+        if gap { out.push(" ") }
+        gap = false
+        out.push_char(c)
+    }
+    if gap { out.push(" ") }
+    out
+}
+
+/// The start of `text` that has at most `limit` UTF-16 units, the unit that the limits count in.
+priv fn cut(text: str, limit: u64) -> view str from { text } {
+    let units: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let size = std.text.scalar_len(text.byte(at))
+        units += if size == 4 { 2 } else { 1 }
+        if units > limit { break }
+        at += size
+    }
+    text[0..at]
+}
+
+/// One line of at most `limit` UTF-16 units, with an ellipsis when it was longer.
+priv fn clip(text: str, limit: u64) -> str {
+    let flat = collapse(text).trim()
+    if cut(flat, limit).len() == flat.len() { return flat }
+    "${cut(flat, limit - 1)}…"
+}
+
+priv fn base_name(path: str) -> str {
+    std.path.file_name(path) ?? path.clone()
+}
+
+/// The home folder as `~`, for display.
+priv fn tilde(path: str, home: str) -> str {
+    if home.is_empty() { return path.clone() }
+    let at = path.find(home) catch { NotFound {} => return path.clone() }
+    "${path[0..at]}~${path[at + home.len()..]}"
+}
+
+priv fn some_text(move text: str) -> Option<str> {
+    if text.is_empty() { .None } else { .Some(move text) }
+}
+
+/// The text under `key`, or an empty text when it is missing or is not a text.
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    let .Some(field) = v.get_view(key) else { return "" }
+    field.as_str() ?? ""
+}
+
+priv fn flag_at(v: std.json.Value, key: str) -> bool {
+    let .Some(field) = v.get_view(key) else { return false }
+    field.as_bool() ?? false
+}
+
+/// A whole number. A fraction is cut off.
+priv fn number_at(v: std.json.Value, key: str) -> Option<i64> {
+    let .Some(field) = v.get_view(key) else { return .None }
+    if field.as_i64() is .Some(n) { return .Some(n) }
+    field.as_f64().map { move f => f.to_i64() }
+}
+
+/// An RFC 3339 time as milliseconds since the Unix epoch.
+priv fn time_at(v: std.json.Value, key: str) -> Option<i64> {
+    let time: Option<std.time.Timestamp> = try std.time.parse_rfc3339(text_at(v, key))
+    time.map { move t => t.ns / 1_000_000 }
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+/// The items of a list, or nothing when `v` is anything else. Lua writes an empty list as `{}`.
+priv fn items_at(v: std.json.Value, key: str) -> Vec<view std.json.Value> from { v } {
+    let out: Vec<view std.json.Value> = []
+    if v.get_view(key) is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) { out.push(item) }
+        }
+    }
+    out
+}
+
+priv const COLLATION: str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$$0123456789abcdefghijklmnopqrstuvwxyz"
+
+priv fn collation_rank(b: u8) -> u64 {
+    let low = std.text.ascii_lower(b)
+    for i in 0..COLLATION.len() {
+        if COLLATION.byte(i) == low { return i }
+    }
+    256 + low.to_u64()
+}
+
+/// The order of a file list: signs, digits, then letters, with the case only as a tie break.
+priv fn collate(a: str, b: str) -> Ordering {
+    let shared = std.num.min(a.len(), b.len())
+    for i in 0..shared {
+        let order = collation_rank(a.byte(i)).cmp(collation_rank(b.byte(i)))
+        if order != Ordering.Equal { return order }
+    }
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    std.text.cmp(b, a)
+}

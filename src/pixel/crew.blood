@@ -1,0 +1,452 @@
+/// The crates of one project: where each one stands, walks and jumps.
+namespace pixel
+
+/// Pixels in a second.
+priv const SPEED: f64 = 44.0
+/// How long a working crate stays at a place before it follows the next activity.
+priv const DWELL: f64 = 6.0
+/// How long a finished crate waits before it goes home.
+priv const HOME_PAUSE: f64 = 1.6
+/// How long a finished crate without a parent stays before it leaves.
+priv const ORPHAN_STAY: f64 = 300.0
+/// How long the lid is open before a jump, how long the jump takes, and how high it goes.
+priv const OPEN_TIME: f64 = 0.45
+priv const JUMP_TIME: f64 = 0.95
+const JUMP_HEIGHT: f64 = 34.0
+/// How deep a crate sits in its parent, below the ground that the parent stands on.
+const DEPTH: f64 = 4.0
+/// How long the lid needs to open or to close.
+priv const LID_TIME: f64 = 0.18
+const LEAVE_TIME: f64 = 0.7
+/// How far the crate lands from its parent, and from how far it jumps back when others are in between.
+priv const BESIDE: f64 = 20.0
+priv const REACH: f64 = 60.0
+/// How long a crate waits for another one before it walks around it.
+priv const PATIENCE: f64 = 0.15
+
+/// An agent as the village shows it.
+pub struct Actor {
+    pub member: model.Member,
+    /// The colors of its main session.
+    pub livery: model.Livery,
+    /// The color of its worktree, as `0xRRGGBB`.
+    pub flag: Option<u32>,
+    pub hidden: bool,
+}
+
+/// A jump out of the crate of the parent, or back into it.
+struct Jump {
+    parent: str,
+    home: bool,
+    from: Point,
+    to: Point,
+    /// From `0` to `1`. Negative while the parent opens its lid.
+    part: f64,
+}
+
+@derive(Copy, Eq, Show)
+enum Side { Up, Down, Left, Right }
+
+struct Crate {
+    actor: Actor,
+    /// The index of its pictures.
+    art: u64,
+    at: Point,
+    side: Side = .Down,
+    /// The place where it stands or walks to.
+    place: Option<model.Place> = .None,
+    /// Where it stands at that place. No other crate has the same spot.
+    spot: Option<Point> = .None,
+    way: Vec<Point> = [],
+    /// The next point of `way`.
+    leg: u64 = 0,
+    /// Whether it moved in the last step. It can wait for another crate on its way.
+    moving: bool = false,
+    /// Since when another crate is in its way.
+    stopped: Option<f64> = .None,
+    /// When it may look for a new way.
+    retry: f64 = 0.0,
+    /// Which crate it is, counted from the start.
+    number: i32 = 0,
+    arrived: f64 = -1000.0,
+    jump: Option<Jump> = .None,
+    /// When it finished, as long as it has not reached its parent.
+    finished: Option<f64> = .None,
+    /// Whether it walks to its parent.
+    returning: bool = false,
+    /// From when until when its lid is open for another crate. Otherwise it is closed.
+    open_from: f64 = -1000.0,
+    open_until: f64 = -1000.0,
+    landed: f64 = -1000.0,
+    /// When it is gone. It blinks until then.
+    leaves: Option<f64> = .None,
+}
+
+fn Crate.is_walking(c: Crate) -> bool { c.leg < c.way.len() }
+/// Where it is solid. A crate in the air comes down at the end of its jump, or not at all.
+fn Crate.body(c: Crate) -> Option<Point> {
+    if c.leaves.is_some() { return .None }
+    if c.jump is .Some(j) { return if j.home { .None } else { .Some(j.to) } }
+    .Some(c.at)
+}
+
+/// Opens the lid for a crate that jumps, and keeps it open until then.
+priv fn Crate.open(mut c: Crate, now: f64, until: f64) {
+    if now > c.open_until { c.open_from = now }
+    c.open_until = std.f64.max(c.open_until, until)
+}
+
+/// How far the lid is open, or nothing when it is closed.
+fn Crate.lid(c: Crate, now: f64) -> Option<Look> {
+    let part = std.f64.min(now - c.open_from, c.open_until + LID_TIME - now) / LID_TIME
+    if part <= 0.0 { .None } else if part < 0.45 { .Some(.Gap) } else if part < 1.0 { .Some(.Half) } else { .Some(.Wide) }
+}
+
+priv fn Crate.stop(mut c: Crate) {
+    c.way.clear()
+    c.leg = 0
+    c.stopped = .None
+    c.side = .Down
+}
+
+fn Crate.is_mayor(c: Crate) -> bool { c.actor.member.kind == model.Role.Mayor }
+/// Whether the user can see it and click on it.
+fn Crate.shows(c: Crate) -> bool {
+    let waits = if c.jump is .Some(j) { !j.home && j.part < 0.0 } else { false }
+    !c.actor.hidden && !waits
+}
+
+@derive(Copy)
+struct Straw { x: f64, y: f64, vx: f64, vy: f64, born: f64, rgb: u32 }
+
+struct Crew {
+    /// In the order that they came. Each agent is here once at most.
+    crates: Vec<Crate> = [],
+    /// The finished agents that are back in the crate of their parent.
+    absorbed: Set<str> = Set.new(),
+    /// Whether a crate left since the last look.
+    changed: bool = false,
+    straws: Vec<Straw> = [],
+    now: f64 = 0.0,
+    draws: i32 = 0,
+    /// How many crates came so far.
+    count: i32 = 0,
+}
+
+/// Whether the crate goes back into the crate of its parent.
+priv fn goes_home(m: model.Member) -> bool { m.kind == model.Role.Agent && m.status == model.Status.Succeeded }
+
+fn Crew.find(c: Crew, id: str) -> Option<u64> {
+    c.crates.find_index { k => k.actor.member.id == id && k.leaves.is_none() }
+}
+
+/// The visible crate that an agent came from: the agent that started it, else its main session.
+priv fn Crew.parent_of(c: Crew, m: model.Member) -> Option<u64> {
+    for id in [m.spawned_by.clone(), m.parent_id.clone()] {
+        let .Some(id) = id else { continue }
+        let .Some(i) = c.find(id) else { continue }
+        if id != m.id && !c.crates[i].actor.hidden && c.crates[i].jump.is_none() { return .Some(i) }
+    }
+    .None
+}
+
+fn Crew.clear(mut c: Crew) {
+    c.crates.clear()
+    c.absorbed.clear()
+    c.straws.clear()
+}
+
+/// Brings the crates in line with the agents. With `at_once` they stand at their places without a walk.
+fn Crew.sync(mut c: Crew, g: Ground, move actors: Vec<(Actor, u64)>, at_once: bool) {
+    let seen: Set<str> = Set.new()
+    for (actor, _) in actors { let _ = seen.insert(actor.member.id.clone()) }
+    for (actor, art) in move actors {
+        let id = actor.member.id.clone()
+        let homing = goes_home(actor.member)
+        if homing {
+            if c.absorbed.contains(id) { continue }
+            let has_parent = if actor.member.parent_id is .Some(p) { seen.contains(p) } else { false }
+            if c.find(id).is_none() && at_once && has_parent {
+                let _ = c.absorbed.insert(move id)
+                continue
+            }
+        } else {
+            let _ = c.absorbed.remove(id)
+        }
+        let i: u64 = if c.find(id) is .Some(at) {
+            c.crates[at].actor = move actor
+            c.crates[at].art = art
+            at
+        } else {
+            c.add(g, move actor, art, at_once)
+        }
+        if !homing {
+            c.crates[i].finished = .None
+            if c.crates[i].returning {
+                c.crates[i].returning = false
+                c.crates[i].stop()
+            }
+        } else if c.crates[i].finished.is_none() {
+            c.crates[i].finished = .Some(c.now)
+        }
+        if at_once && !(homing && c.crates[i].place.is_some()) {
+            let place = c.crates[i].actor.member.place()
+            c.crates[i].at = c.claim(g, i, place)
+            c.crates[i].stop()
+            c.crates[i].jump = .None
+        }
+    }
+    c.absorbed.retain { id => seen.contains(id) }
+    for k in mut c.crates {
+        // A crate on its way home may finish it.
+        if seen.contains(k.actor.member.id) || k.leaves.is_some() || k.returning || k.jump.is_some() { continue }
+        k.leaves = .Some(c.now + LEAVE_TIME)
+        k.place = .None
+        k.spot = .None
+    }
+}
+
+/// Adds a crate that jumps out of its parent, or that comes out of the inn.
+priv fn Crew.add(mut c: Crew, g: Ground, move actor: Actor, art: u64, at_once: bool) -> u64 {
+    let parent: Option<u64> = if at_once { .None } else { c.parent_of(actor.member) }
+    c.count += 1
+    let k = Crate { actor: move actor, art, number: c.count, at: if at_once { door(.Inn) } else { g.free_near(door(.Inn), c.bodies(.None)) } }
+    if parent is .Some(p) {
+        let at = c.crates[p].at
+        k.at = at
+        k.jump = .Some(Jump { parent: c.crates[p].actor.member.id.clone(), home: false, from: pt(at.x, at.y + DEPTH), to: c.beside(g, p, .None), part: -OPEN_TIME / JUMP_TIME })
+        c.crates[p].open(c.now, c.now + OPEN_TIME + JUMP_TIME * 0.6)
+    }
+    c.crates.push(move k)
+    c.crates.len() - 1
+}
+
+/// The bodies of all crates, without the one at `but`.
+fn Crew.bodies(c: Crew, but: Option<u64>) -> Vec<Point> {
+    let out: Vec<Point> = []
+    for j in 0..c.crates.len() {
+        if but == .Some(j) { continue }
+        if c.crates[j].body() is .Some(p) { out.push(p) }
+    }
+    out
+}
+
+/// The free point next to a parent where a crate lands, or from where it jumps back.
+priv fn Crew.beside(c: Crew, g: Ground, parent: u64, but: Option<u64>) -> Point {
+    let at = c.crates[parent].at
+    let others = c.bodies(but)
+    let (right, left) = (g.free_near(pt(at.x + BESIDE, at.y + 2.0), others), g.free_near(pt(at.x - BESIDE, at.y + 2.0), others))
+    if left.distance(at) + 1.0 < right.distance(at) { left } else { right }
+}
+
+priv fn Crew.burst(mut c: Crew, at: Point, count: i32) {
+    for i in 0..count {
+        c.draws += 1
+        let (a, b) = (hash(c.draws, i, 11), hash(c.draws, i, 12))
+        c.straws.push(Straw { x: at.x, y: at.y - 12.0, vx: (a - 0.5) * 60.0, vy: -40.0 - b * 50.0, born: c.now, rgb: [model.STRAW, 0xd99a28, 0xfff6dc][(i % 3).to_u64()] })
+    }
+}
+
+/// Takes the first free spot of `place`, and returns where that is.
+priv fn Crew.claim(mut c: Crew, g: Ground, i: u64, place: model.Place) -> Point {
+    let spot = c.first_free(i, slots(place)) ?? c.first_free(i, g.spare) ?? c.first_free(i, all_slots()) ?? door(place)
+    c.crates[i].place = .Some(place)
+    c.crates[i].spot = .Some(spot)
+    spot
+}
+
+priv fn Crew.first_free(c: Crew, but: u64, spots: Vec<Point>) -> Option<Point> {
+    for p in spots {
+        let free = true
+        for j in 0..c.crates.len() {
+            if j != but && c.crates[j].spot == .Some(p) { free = false }
+        }
+        if free { return .Some(p) }
+    }
+    .None
+}
+
+/// Whether a visible crate works at `place`. One that still walks there does not count.
+fn Crew.is_busy(c: Crew, place: model.Place) -> bool {
+    for k in c.crates {
+        if k.shows() && !k.is_walking() && k.jump.is_none() && k.place == .Some(place) && k.spot == .Some(k.at) && k.actor.member.status == model.Status.Running { return true }
+    }
+    false
+}
+
+fn Crew.update(mut c: Crew, g: Ground, delta: f64) {
+    c.now += delta
+    for i in 0..c.crates.len() {
+        if c.crates[i].leaves.is_some() { continue }
+        if c.crates[i].jump.take() is .Some(jump) { c.fly(i, move jump, delta) } else { c.step(g, i, delta) }
+    }
+    c.crates.retain { k => if k.leaves is .Some(t) { t > c.now } else { true } }
+    for s in mut c.straws {
+        s.vy += 190.0 * delta
+        s.x += s.vx * delta
+        s.y += s.vy * delta
+    }
+    c.straws.retain { s => c.now - s.born < 0.6 }
+}
+
+priv fn Crew.fly(mut c: Crew, i: u64, move jump: Jump, delta: f64) {
+    let waited = jump.part < 0.0
+    jump.part += delta / JUMP_TIME
+    if waited && jump.part >= 0.0 && !jump.home { c.burst(jump.from, 9) }
+    let parent = c.find(jump.parent)
+    if jump.part < 1.0 {
+        c.crates[i].jump = .Some(move jump)
+        return
+    }
+    if !jump.home {
+        c.crates[i].at = jump.to
+        c.crates[i].landed = c.now
+        c.crates[i].arrived = c.now - DWELL
+        return
+    }
+    if parent is .Some(p) {
+        let at = c.crates[p].at
+        c.burst(at, 10)
+        c.crates[p].landed = c.now
+    }
+    c.absorb(i, c.now)
+}
+
+/// Takes a finished crate out of the village at the time `gone`.
+priv fn Crew.absorb(mut c: Crew, i: u64, gone: f64) {
+    let _ = c.absorbed.insert(c.crates[i].actor.member.id.clone())
+    c.crates[i].leaves = .Some(gone)
+    c.crates[i].place = .None
+    c.crates[i].spot = .None
+    c.changed = true
+}
+
+priv fn Crew.step(mut c: Crew, g: Ground, i: u64, delta: f64) {
+    c.crates[i].moving = false
+    // A crate stands still while another one jumps out of it or comes home to it.
+    if c.is_awaited(i) { return }
+    if c.crates[i].is_walking() {
+        c.walk(g, i, SPEED * delta)
+        return
+    }
+    if c.crates[i].finished is .Some(since) {
+        if c.crates[i].actor.hidden {
+            c.absorb(i, c.now)
+        } else if c.now - since > HOME_PAUSE {
+            c.go_home(g, i, since)
+        }
+        if c.crates[i].returning || c.crates[i].leaves.is_some() || c.crates[i].jump.is_some() || c.crates[i].place.is_some() { return }
+    }
+    let place = c.crates[i].actor.member.place()
+    if c.crates[i].place != .Some(place) {
+        let urgent = c.crates[i].actor.member.status != model.Status.Running
+        if !urgent && c.now - c.crates[i].arrived < DWELL { return }
+        let _ = c.claim(g, i, place)
+        c.crates[i].retry = c.now
+    }
+    // Something can be in the way, so it tries again from where it came.
+    if c.crates[i].spot is .Some(spot) {
+        if spot != c.crates[i].at { c.head_for(g, i, spot) }
+    }
+}
+
+/// Plans the way to a point, at most a few times in a second.
+priv fn Crew.head_for(mut c: Crew, g: Ground, i: u64, to: Point) {
+    if c.now < c.crates[i].retry { return }
+    c.crates[i].way = g.route(c.crates[i].at, to, c.bodies(.Some(i)))
+    c.crates[i].leg = 0
+    c.crates[i].stopped = .None
+    c.crates[i].retry = c.now + 0.4 + hash(c.crates[i].number, 0, 5) * 0.2
+}
+
+/// Walks on, but never into another crate. When one stays in the way, it plans a way around it.
+priv fn Crew.walk(mut c: Crew, g: Ground, i: u64, distance: f64) {
+    let others = c.bodies(.Some(i))
+    let left = distance
+    while left > 0.0 && c.crates[i].is_walking() {
+        let before = c.crates[i].at
+        let part = std.f64.min(left, 1.0)
+        c.crates[i].advance(part, c.now)
+        left -= part
+        let at = c.crates[i].at
+        let hit = false
+        for o in others {
+            if bodies_touch(at, o) && !(bodies_touch(before, o) && at.distance(o) > before.distance(o)) { hit = true }
+        }
+        if !hit {
+            c.crates[i].moving = true
+            c.crates[i].stopped = .None
+            continue
+        }
+        c.crates[i].at = before
+        let since = c.crates[i].stopped ?? c.now
+        c.crates[i].stopped = .Some(since)
+        if c.now - since >= PATIENCE && c.now >= c.crates[i].retry {
+            let goal = c.crates[i].spot ?? c.crates[i].way[c.crates[i].way.len() - 1]
+            c.head_for(g, i, goal)
+        }
+        return
+    }
+}
+
+priv fn Crew.is_awaited(c: Crew, i: u64) -> bool {
+    let id = c.crates[i].actor.member.id
+    for k in c.crates {
+        if k.jump is .Some(j) {
+            if j.parent == id { return true }
+        }
+        if !k.returning || k.at.distance(c.crates[i].at) > 50.0 { continue }
+        if c.parent_of(k.actor.member) == .Some(i) { return true }
+    }
+    false
+}
+
+/// Walks to the parent, and jumps into it from there. Without a parent, it leaves after a while.
+priv fn Crew.go_home(mut c: Crew, g: Ground, i: u64, since: f64) {
+    let .Some(p) = c.parent_of(c.crates[i].actor.member) else {
+        c.crates[i].returning = false
+        if c.now - since > ORPHAN_STAY { c.absorb(i, c.now + LEAVE_TIME) }
+        return
+    }
+    let (from, at) = (c.crates[i].at, c.crates[p].at)
+    c.crates[i].place = .None
+    c.crates[i].spot = .None
+    if c.crates[i].returning && c.now < c.crates[i].retry { return }
+    c.crates[i].returning = true
+    c.crates[i].retry = c.now
+    let near = c.beside(g, p, .Some(i))
+    if from.distance(at) > REACH || from.distance(at) > near.distance(at) + 8.0 {
+        c.head_for(g, i, near)
+        // When others close the way, a crate that is near enough jumps over them.
+        if c.crates[i].way.len() > 1 || from.distance(at) > REACH { return }
+    }
+    c.crates[p].open(c.now, c.now + OPEN_TIME + JUMP_TIME)
+    c.crates[i].stop()
+    c.crates[i].returning = false
+    c.crates[i].jump = .Some(Jump { parent: c.crates[p].actor.member.id.clone(), home: true, from, to: pt(at.x, at.y + DEPTH), part: -OPEN_TIME / JUMP_TIME })
+}
+
+/// Moves along the way, in the direction of the next corner.
+priv fn Crate.advance(mut k: Crate, distance: f64, now: f64) {
+    let left = distance
+    while k.is_walking() && left > 0.0 {
+        let next = k.way[k.leg]
+        let (dx, dy) = (next.x - k.at.x, next.y - k.at.y)
+        let length = std.f64.hypot(dx, dy)
+        if length > 0.1 {
+            k.side = if std.f64.abs(dx) > std.f64.abs(dy) { if dx > 0.0 { .Right } else { .Left } } else if dy > 0.0 { .Down } else { .Up }
+        }
+        if length <= left {
+            k.at = next
+            k.leg += 1
+            left -= length
+        } else {
+            k.at = pt(k.at.x + dx / length * left, k.at.y + dy / length * left)
+            left = 0.0
+        }
+    }
+    if !k.is_walking() {
+        k.arrived = now
+        k.side = .Down
+    }
+}

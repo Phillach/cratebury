@@ -1,0 +1,92 @@
+namespace fleet
+
+priv const GO: str = r#"{"message":{"role":"user","content":"go"}}"#
+priv const ASKS: str = r#"{"message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"BLOCKED: Which format?"}]}}"#
+priv const REPORTS: str = r#"{"message":{"role":"assistant","content":[{"type":"tool_use","id":"report","name":"SubagentHandback","input":{"message":"BLOCKED: Which format?"}}]}}"#
+priv const DONE: str = r#"{"message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}}"#
+priv const COORDINATOR: str = r#"{"isMeta":true,"origin":{"kind":"coordinator"},"message":{"role":"user","content":"Use PDF"}}"#
+
+priv fn info_from(lines: Vec<str>) -> Info {
+    info_of([], parse_lines(std.text.join(lines, "\n"), false, .Common), "/home/me", .Common)
+}
+
+priv fn outcome(lines: Vec<str>) -> (model.Status, str) {
+    let info = info_from(lines)
+    (finished_status(info.failed, info.handback), info.handback)
+}
+
+test "the next report replaces an answered question" {
+    for answer in [
+        COORDINATOR
+        r#"{"isMeta":true,"origin":{"kind":"peer"},"message":{"role":"user","content":"Use PDF"}}"#
+        r#"{"message":{"role":"user","content":[{"type":"text","text":"Use PDF"}]}}"#
+    ] {
+        assert outcome([GO, ASKS, answer.clone(), DONE]) == (model.Status.Succeeded, "Done.")
+        assert outcome([GO, REPORTS, answer.clone(), DONE]) == (model.Status.Succeeded, "Done.")
+    }
+}
+
+test "injected messages do not replace a report" {
+    for injected in [
+        r#"{"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"report"},{"type":"text","text":"note"}]}}"#
+        r#"{"message":{"role":"user","content":[{"type":"text","text":"<system-reminder>note</system-reminder>"}]}}"#
+        r#"{"isMeta":true,"message":{"role":"user","content":"note"}}"#
+        r#"{"isMeta":true,"origin":{"kind":"task-notification"},"message":{"role":"user","content":"Task finished"}}"#
+    ] {
+        assert outcome([GO, REPORTS, injected.clone(), DONE]) == (model.Status.Asking, "BLOCKED: Which format?")
+    }
+}
+
+test "an API error after an answer is a failure, not the old question" {
+    let error = r#"{"isApiErrorMessage":true,"message":{"role":"assistant","content":[]}}"#
+    assert outcome([GO, ASKS, COORDINATOR, error]) == (model.Status.Failed, "")
+}
+
+test "a Pi transcript reads like one of Claude Code" {
+    let info = info_from([
+        r#"{"type":"session","timestamp":"2026-01-01T00:00:00.500Z","cwd":"/work"}"#
+        r#"{"type":"model_change","modelId":"m1"}"#
+        r#"{"type":"thinking_level_change","thinkingLevel":"high"}"#
+        r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"go"}]}}"#
+        r#"{"type":"message","timestamp":"2026-01-01T00:00:01Z","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"a","name":"read","arguments":{"path":"/work/x.ts"}},{"type":"toolCall","id":"b","name":"agent","arguments":{"agent":"scout","task":"Look around"}}]}}"#
+        r#"{"type":"message","message":{"role":"toolResult","toolCallId":"a"}}"#
+    ])
+    assert info.cwd == "/work" && info.model == "m1" && info.effort == "high"
+    assert info.recent[0].detail == "Sends scout: Look around" && info.recent[1].detail == "Reads x.ts"
+    assert info.recent[1].at == Option.Some(1_767_225_601_000)
+    assert info.open_tools == 1 && info.waiting_on_model && info.spawn_calls == ["b"]
+    let asked = r#"{"type":"message","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"BLOCKED: Which format?"}]}}"#
+    let answer = r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"PDF"}]}}"#
+    let done = r#"{"type":"message","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Done."}]}}"#
+    assert outcome([asked, answer, done]).1 == "Done."
+}
+
+test "lines that are cut off, broken or of another type are left out" {
+    let info = info_from([
+        r#"sage":{"role":"user"}}"#
+        "", "null", "5", "[]", "{}"
+        r#"{"message":5,"timestamp":7,"cwd":[]}"#
+        r#"{"message":{"role":"assistant","content":{}}}"#
+        r#"{"message":{"role":"assistant","content":[null,5,{"type":"tool_use"},{"type":"tool_use","id":"z","name":"Read","input":"x"}]}}"#
+        r#"{"message":{"role":"assi"#
+    ])
+    assert info.recent.len() == 2 && info.recent[0].detail == "Reads "
+}
+
+test "the reader goes back until it finds a step, and reads a file again only when it changes" {
+    provide { Real } {
+        assert with_folder { dir =>
+            let file = "$dir/long.jsonl"
+            let step = r#"{"timestamp":"2026-01-01T00:00:00Z","cwd":"/work","message":{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Read","input":{"file_path":"/work/é.ts"}}]}}"#
+            let noise = "{\"message\":{\"role\":\"user\",\"content\":\"${std.text.repeat("é", 400)}\"}}\n"
+            write_file(file, "$step\n${std.text.repeat(noise, 500)}")
+            let transcripts = Transcripts.new("/home/me")
+            let info = transcripts.read(file) ?? Info {}
+            assert info.cwd == "/work" && info.recent.len() == 1 && info.recent[0].detail == "Reads é.ts"
+            write_file(file, "$step\n")
+            assert (transcripts.read(file) ?? Info {}).recent.len() == 1
+            remove_file(file)
+            assert transcripts.read(file).is_none()
+        }
+    }
+}

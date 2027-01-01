@@ -1,0 +1,36 @@
+/// What a crate says about its work.
+namespace model
+
+@derive(Eq, Show)
+pub struct Bubble { pub text: str }
+
+pub fn Member.bubble(m: Member, now_ms: i64) -> Bubble {
+    if m.kind == Role.Mayor { return mayor_bubble(m) }
+    match m.status {
+        .Pending => {
+            let quiet = now_ms.saturating_sub(m.updated_at ?? now_ms)
+            let minutes = std.num.max<i64>(1, quiet.saturating_add(30_000) / 60_000)
+            Bubble { text: "Resting. No activity for $minutes min" }
+        }
+        .Asking => Bubble { text: "Has a question for you" }
+        .Succeeded => Bubble { text: "Done" }
+        .Failed => Bubble { text: "Stopped without a report" }
+        .Running => if m.current is .Some(step) {
+            Bubble { text: step.detail.clone() }
+        } else {
+            Bubble { text: "Getting started" }
+        }
+    }
+}
+
+priv fn mayor_bubble(m: Member) -> Bubble {
+    // A session without a message of its own repeats its task, which its title already shows.
+    let text = if !m.activity.is_empty() && m.activity != m.description {
+        m.activity.clone()
+    } else if m.current is .Some(step) {
+        step.detail.clone()
+    } else {
+        "Main session"
+    }
+    Bubble { text }
+}

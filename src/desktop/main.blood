@@ -1,0 +1,272 @@
+namespace desktop
+
+priv const WIDTH: f64 = 1440.0
+priv const HEIGHT: f64 = 900.0
+/// Titled, closable, can go to the Dock, resizable, and the page goes under the title bar.
+priv const WINDOW_STYLE: u64 = 32783
+
+@repr(C)
+@derive(Copy)
+pub struct HotKeyId { signature: u32, id: u32 }
+
+@repr(C)
+@derive(Copy)
+pub struct EventType { class: u32, kind: u32 }
+
+pub extern service Carbon {
+    fn event_target() -> u64 = "GetApplicationEventTarget"
+    fn install_handler(target: u64, handler: std.ffi.CFn<fn(u64, u64, u64) -> i32>, count: u64, kinds: EventType, context: u64, out: u64) -> i32 = "InstallEventHandler"
+    fn register_hot_key(key: u32, modifiers: u32, move id: HotKeyId, target: u64, options: u32, mut out: u64) -> i32 = "RegisterEventHotKey"
+}
+
+/// Control-Option-V, in every app.
+priv fn register_shortcut(app: u64) needs { Carbon, Callbacks, std.sys.Stdio } {
+    let target = Carbon.event_target()
+    // The event class `keyb`, a pressed hot key.
+    let kinds = EventType { class: 0x6b657962, kind: 5 }
+    let handled = Carbon.install_handler(target, Callbacks.hot_key(), 1, kinds, app, 0)
+    let key: u64 = 0
+    let registered = Carbon.register_hot_key(9, 0x1000 | 0x0800, HotKeyId { signature: 0x666c7368, id: 1 }, target, 0, mut key)
+    if handled != 0 || registered != 0 { say("The shortcut Control+Alt+V is in use by another app.") }
+}
+
+priv fn crate_image(open: bool) -> Obj needs { Ns } {
+    let points = CRATE_SIDE.to_f64()
+    let image = Ns.init_image(Ns.alloc(Ns.class_named(c"NSImage")), objc.CgSize.new(points, points))
+    for side in [CRATE_SIDE, CRATE_SIDE * 2] { Ns.add_rep(image, bitmap(side, points, crate_bitmap(side, open))) }
+    Ns.set_template(image, true)
+    image
+}
+
+priv fn make_tray(closed: Obj) -> Obj needs { Ns } {
+    let item = Ns.retain(Ns.status_item(Ns.status_bar(Ns.class_named(c"NSStatusBar")), -1.0))
+    let button = Ns.button(item)
+    let font = Ns.class_named(c"NSFont")
+    Ns.set_image(button, closed)
+    // The image, then the title.
+    Ns.set_image_position(button, 2)
+    Ns.set_font(button, Ns.digit_font(font, Ns.font_size(font), 0.0))
+    Ns.set_tooltip(button, text("Cratebury"))
+    item
+}
+
+priv fn make_web(me: Obj, grass: Obj, area: objc.CgRect) -> Obj needs { Ns } {
+    let config = Ns.new(Ns.class_named(c"WKWebViewConfiguration"))
+    let source: str = "document.documentElement.classList.add('desktop');"
+    Ns.add_script(Ns.content_controller(config), Ns.init_script(Ns.alloc(Ns.class_named(c"WKUserScript")), text(source), 0, true))
+    let web = Ns.init_web(Ns.alloc(Ns.class_named(c"WKWebView")), area, config)
+    Ns.set_navigation(web, me)
+    Ns.set_ui(web, me)
+    Ns.set_under_color(web, grass)
+    Ns.set_inspectable(web, true)
+    // The width and the height follow the window.
+    Ns.set_autoresize(web, 18)
+    web
+}
+
+/// The height of the strip that moves the window, as in `style.css`.
+priv const STRIP: f64 = 30.0
+
+priv fn make_window(me: Obj, saved: Option<objc.CgRect>) -> (Obj, Obj) needs { Ns } {
+    let window = Ns.init_window(Ns.alloc(Ns.class_named(c"NSWindow")), objc.CgRect.new(0.0, 0.0, WIDTH, HEIGHT), WINDOW_STYLE, 2, false)
+    Ns.set_released_when_closed(window, false)
+    Ns.set_title(window, text("Cratebury"))
+    Ns.set_clear_titlebar(window, true)
+    Ns.set_title_visibility(window, 1)
+    Ns.set_min_size(window, objc.CgSize.new(MIN_WIDTH, MIN_HEIGHT))
+    let grass = Ns.color(Ns.class_named(c"NSColor"), 87.0 / 255.0, 168.0 / 255.0, 63.0 / 255.0, 1.0)
+    Ns.set_background(window, grass)
+    if saved is .Some(frame) { Ns.set_window_frame(window, frame, false) } else { Ns.center(window) }
+
+    let content = Ns.content_view(window)
+    let area = Ns.bounds(content)
+    let web = make_web(me, grass, area)
+    Ns.add_subview(content, web)
+    let strip = Ns.init_view(Ns.alloc(Ns.class_named(c"CrateburyStrip")), objc.CgRect.new(0.0, area.size.height - STRIP, area.size.width, STRIP))
+    Ns.set_autoresize(strip, 10)
+    Ns.add_subview(content, strip)
+    Ns.set_delegate(window, me)
+    place_buttons(window)
+    (window, web)
+}
+
+priv fn add_submenu(bar: Obj, title: str) -> Obj needs { Ns } {
+    let menu = new_menu(title)
+    Ns.set_submenu(menu_item(bar, title, .None, ""), menu)
+    menu
+}
+
+priv fn make_main_menu(app: Obj, me: Obj) needs { Ns, objc.Runtime } {
+    let separator = Ns.class_named(c"NSMenuItem")
+    let bar = new_menu("")
+
+    let village = add_submenu(bar, "Cratebury")
+    Ns.set_target(menu_item(village, "About Cratebury", .Some(objc.Runtime.sel_register(c"aboutVillage:")), ""), me)
+    Ns.add_item(village, Ns.separator(separator))
+    let _ = menu_item(village, "Hide Cratebury", .Some(objc.Runtime.sel_register(c"hide:")), "h")
+    Ns.set_modifiers(menu_item(village, "Hide Others", .Some(objc.Runtime.sel_register(c"hideOtherApplications:")), "h"), COMMAND | OPTION)
+    let _ = menu_item(village, "Show All", .Some(objc.Runtime.sel_register(c"unhideAllApplications:")), "")
+    Ns.add_item(village, Ns.separator(separator))
+    let _ = menu_item(village, "Quit Cratebury", .Some(objc.Runtime.sel_register(c"terminate:")), "q")
+
+    let file = add_submenu(bar, "File")
+    let _ = menu_item(file, "Close Window", .Some(objc.Runtime.sel_register(c"performClose:")), "w")
+
+    let edit = add_submenu(bar, "Edit")
+    let _ = menu_item(edit, "Undo", .Some(objc.Runtime.sel_register(c"undo:")), "z")
+    let _ = menu_item(edit, "Redo", .Some(objc.Runtime.sel_register(c"redo:")), "Z")
+    Ns.add_item(edit, Ns.separator(separator))
+    let _ = menu_item(edit, "Cut", .Some(objc.Runtime.sel_register(c"cut:")), "x")
+    let _ = menu_item(edit, "Copy", .Some(objc.Runtime.sel_register(c"copy:")), "c")
+    let _ = menu_item(edit, "Paste", .Some(objc.Runtime.sel_register(c"paste:")), "v")
+    let _ = menu_item(edit, "Delete", .Some(objc.Runtime.sel_register(c"delete:")), "")
+    let _ = menu_item(edit, "Select All", .Some(objc.Runtime.sel_register(c"selectAll:")), "a")
+
+    let view = add_submenu(bar, "View")
+    Ns.set_target(menu_item(view, "Reload", .Some(objc.Runtime.sel_register(c"reloadVillage:")), "r"), me)
+    Ns.add_item(view, Ns.separator(separator))
+    for row in [("Actual Size", "0", 0i64), ("Zoom In", "+", 1), ("Zoom Out", "-", -1)] {
+        let item = menu_item(view, row.0, .Some(objc.Runtime.sel_register(c"zoomPage:")), row.1)
+        Ns.set_tag(item, row.2)
+        Ns.set_target(item, me)
+    }
+    Ns.add_item(view, Ns.separator(separator))
+    Ns.set_modifiers(menu_item(view, "Enter Full Screen", .Some(objc.Runtime.sel_register(c"toggleFullScreen:")), "f"), COMMAND | CONTROL)
+
+    let window = add_submenu(bar, "Window")
+    let _ = menu_item(window, "Minimize", .Some(objc.Runtime.sel_register(c"performMiniaturize:")), "m")
+    let _ = menu_item(window, "Zoom", .Some(objc.Runtime.sel_register(c"performZoom:")), "")
+    Ns.add_item(window, Ns.separator(separator))
+    let _ = menu_item(window, "Bring All to Front", .Some(objc.Runtime.sel_register(c"arrangeInFront:")), "")
+
+    Ns.set_main_menu(app, bar)
+    Ns.set_windows_menu(app, window)
+}
+
+/// The command for the server next to this program. `CRATEBURY_SERVER` names another one.
+priv fn server_job(app: u64, bundle: Obj, demo: bool) -> Job needs { Ns, std.sys.Env, std.sys.Fs } {
+    let here = std.path.parent(text_of(Ns.executable(bundle))) catch { NotFound { .. } => "." }
+    let args: Vec<str> = ["--port", if demo { "0" } else { "4778" }, "--any-port", "--parent", "${std.os.current_pid()}"]
+    if demo { args.push("--demo") }
+    let public = std.path.join(text_of(Ns.resources(bundle)), "public")
+    if std.sys.Fs.exists(public) catch { std.sys.IoError { .. } => false } {
+        args.push("--public")
+        args.push(public)
+    }
+    let program = std.sys.Env.var_non_empty("CRATEBURY_SERVER") ?? std.path.join(here, "village")
+    Job { app, program, args, env: std.sys.Env.vars(), home: std.sys.Env.var("HOME") ?? "" }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.sys.Threads.Live, Ns, Carbon, Callbacks, MainQueue,
+        objc.Runtime, Classes, objc.BlockSys, objc.DarwinBlockRuntime, objc.DarwinAutoreleasePool,
+    } {
+        if false {
+            // Names every callback, so that the build keeps them.
+            let o = Ns.class_named(c"NSObject")
+            let sel = objc.Runtime.sel_register(c"init")
+            on_main(0)
+            on_launched(0, sel, 0)
+            let _ = on_reopen(0, sel, 0, false)
+            on_will_quit(0, sel, 0)
+            let _ = on_yes(0, sel, 0)
+            let _ = on_close(0, sel, 0)
+            on_resized(0, sel, 0)
+            on_loaded(0, sel, 0, 0)
+            on_load_failed(0, sel, 0, 0, 0)
+            on_navigate(0, sel, 0, o, 0)
+            let _ = on_new_window(0, sel, 0, 0, o, 0)
+            on_present(0, sel, 0, 0, 0)
+            on_clicked(0, sel, 0, o, 0)
+            on_open(0, sel, 0)
+            on_answer(0, sel, o)
+            on_project(0, sel, o)
+            on_login(0, sel, 0)
+            on_about(0, sel, 0)
+            on_reload(0, sel, 0)
+            on_zoom(0, sel, o)
+            on_capture(0, sel, 0)
+            on_drag(o, sel, o)
+            let _ = on_hot_key(0, 0, 0)
+        }
+        objc.with_autorelease_pool() { start() }
+    }
+}
+
+priv fn start() -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Threads, Ns, Carbon,
+    Callbacks, MainQueue, objc.Runtime, Classes,
+} {
+    let bundle = Ns.main_bundle(Ns.class_named(c"NSBundle"))
+    let id = text_of(Ns.bundle_id(bundle))
+    // The folder of the earlier Electron app, so the window stays where it was.
+    let name: str = if id.starts_with("app.") { id[4..].clone() } else if id.is_empty() { "cratebury-dev" } else { id.clone() }
+    let folder: str = "${std.sys.Env.var("HOME") ?? ""}/Library/Application Support/$name"
+    let lock = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.open("$folder/instance.lock", .ReadWriteCreate)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            say("Cannot use $path: ${kind.message()}")
+            return 1
+        }
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    let show_note: str = "$name.show"
+    let center = Ns.default_center(Ns.class_named(c"NSDistributedNotificationCenter"))
+    let alone = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+    if !alone {
+        Ns.post(center, text(show_note), .None, .None, true)
+        return 0
+    }
+
+    register_classes()
+    let application = Ns.app(Ns.class_named(c"NSApplication"))
+    let _ = Ns.set_policy(application, 0)
+    let me = Ns.new(Ns.class_named(c"Cratebury"))
+    let bounds_file: str = "$folder/window.json"
+    let (window, web) = make_window(me, saved_frame(bounds_file))
+    let lid_closed = crate_image(false)
+    let parts = Parts { me, window, web, tray: make_tray(lid_closed), lid_open: crate_image(true), lid_closed }
+    let app = std.hot.box_new<App>(App { parts, bounds_file, quiet: std.os.args().contains("--quiet"), capture: std.sys.Env.var_non_empty("CRATEBURY_CAPTURE"), bundled: !id.is_empty() })
+    let _ = Ns.set_variable(me, c"_app", app)
+
+    Ns.set_delegate(application, me)
+    make_main_menu(application, me)
+    if !id.is_empty() { Ns.set_delegate(Ns.notification_center(Ns.class_named(c"UNUserNotificationCenter")), me) }
+    Ns.observe(center, me, objc.Runtime.sel_register(c"openVillage:"), text(show_note), .None)
+    register_shortcut(app)
+    refresh_tray(app)
+
+    let ports = std.sync.Channel.unbounded<u16>()
+    let keeper = Keeper { job: server_job(app, bundle, std.os.args().contains("--demo")), ports: ports.sink() }
+    let listener = match std.sys.Thread.spawn(Listener { app, ports }, { move job => listen(move job) }) {
+        .Ok(thread) => thread
+        .Err(failed) => {
+            let Keeper { ports: sink, .. } = keeper
+            std.sync.Sink.release(move sink)
+            let std.sys.Thread.SpawnError { arg, error } = failed
+            say("Cannot start a thread: ${error.kind.message()}")
+            let Listener { ports: channel, .. } = arg
+            std.sync.Channel.release(move channel)
+            return 1
+        }
+    }
+    let server = match std.sys.Thread.spawn(move keeper, { move k => supervise(move k) }) {
+        .Ok(thread) => thread
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, error } = failed
+            say("Cannot start a thread: ${error.kind.message()}")
+            let Keeper { ports: sink, .. } = arg
+            std.sync.Sink.release(move sink)
+            std.sys.Thread.join(move listener)
+            return 1
+        }
+    }
+    // `run` ends the process itself, so nothing after it runs.
+    Ns.run(application)
+    std.sys.Thread.join(move server)
+    std.sys.Thread.join(move listener)
+    0
+}

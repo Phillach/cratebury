@@ -1,0 +1,11 @@
+/// The `village` program: static files, the SSE stream and the pane focus.
+Package {
+    name: "village"
+    entry: "village.main"
+    deps: [
+        Dep { name: "fleet", caps: [.Clock, .Env, .Fs, .Process] }
+        Dep { name: "model" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}

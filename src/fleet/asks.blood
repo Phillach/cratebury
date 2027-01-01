@@ -1,0 +1,388 @@
+/// Reads the questions of an agent from its tool calls: lists of options, and the HTML forms of omp.
+namespace fleet
+
+/// The questions of Claude Code and Pi, which use the same fields.
+priv fn listed_ask(id: str, fields: Option<view std.json.Value>, answerable: bool) -> Option<model.Ask> {
+    let v = fields?
+    let questions: Vec<model.Question> = []
+    for q in items_at(v, "questions") {
+        let many = flag_at(q, "multiSelect")
+        let choices: Vec<model.Choice> = []
+        for o in items_at(q, "options") {
+            let label = collapse(text_at(o, "label")).trim()
+            let recommended = std.text.ascii_lower_str(label).ends_with("(recommended)")
+            choices.push(model.Choice { label, description: text_at(o, "description"), chosen: recommended && !many })
+        }
+        questions.push(model.Question { title: collapse(text_at(q, "question")).trim(), kind: if many { .Many } else { .One }, choices, other: true })
+    }
+    if questions.is_empty() { return .None }
+    .Some(model.Ask { id: id.clone(), questions, answerable })
+}
+
+/// A part of an HTML text.
+priv enum Token {
+    Open { tag: str, attrs: Vec<(str, str)> }
+    Close { tag: str }
+    Text { text: str }
+}
+
+priv fn attr(attrs: Vec<(str, str)>, name: str) -> Option<str> {
+    for (key, value) in attrs {
+        if key == name { return .Some(value.clone()) }
+    }
+    .None
+}
+
+priv fn is_name(b: u8) -> bool { std.text.is_ascii_digit(b) || (std.text.ascii_lower(b) >= 'a' && std.text.ascii_lower(b) <= 'z') || b == '-' || b == '_' || b == ':' }
+
+/// Splits HTML into tags and texts. It accepts broken HTML, and never fails.
+priv fn tokens(html: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let at: u64 = 0
+    while at < html.len() {
+        if html.byte(at) != '<' {
+            let end = at
+            while end < html.len() && html.byte(end) != '<' { end += 1 }
+            out.push(.Text { text: unescape(html[at..end].clone()) })
+            at = end
+            continue
+        }
+        if html[at..].starts_with("<!--") {
+            at = at + (html[at..].find("-->") ?? html.len()) + 3
+            continue
+        }
+        at += 1
+        let closes = at < html.len() && html.byte(at) == '/'
+        if closes { at += 1 }
+        let start = at
+        while at < html.len() && is_name(html.byte(at)) { at += 1 }
+        let tag = std.text.ascii_lower_str(html[start..at].clone())
+        let attrs = read_attrs(html, mut at)
+        if tag.is_empty() { continue }
+        if closes { out.push(.Close { tag }) } else { out.push(.Open { tag, attrs }) }
+    }
+    out
+}
+
+/// Reads attributes up to the end of the tag, and moves `at` behind it.
+priv fn read_attrs(html: str, mut at: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    while at < html.len() && html.byte(at) != '>' {
+        if !is_name(html.byte(at)) {
+            at += 1
+            continue
+        }
+        let start = at
+        while at < html.len() && is_name(html.byte(at)) { at += 1 }
+        let key = std.text.ascii_lower_str(html[start..at].clone())
+        let value = ""
+        while at < html.len() && std.text.is_ascii_space(html.byte(at)) { at += 1 }
+        if at < html.len() && html.byte(at) == '=' {
+            at += 1
+            while at < html.len() && std.text.is_ascii_space(html.byte(at)) { at += 1 }
+            let quote: u8 = if at < html.len() { html.byte(at) } else { 0 }
+            let quoted = quote == '"' || quote == '\''
+            if quoted { at += 1 }
+            let from = at
+            while at < html.len() && (if quoted { html.byte(at) != quote } else { html.byte(at) != '>' && !std.text.is_ascii_space(html.byte(at)) }) { at += 1 }
+            value = unescape(html[from..at].clone())
+            if quoted && at < html.len() { at += 1 }
+        }
+        out.push((key, value))
+    }
+    if at < html.len() { at += 1 }
+    out
+}
+
+priv fn unescape(text: str) -> str {
+    if !text.contains("&") { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let size = std.text.scalar_len(text.byte(at))
+        let n = if text.byte(at) == '&' { text[at..].find(";") ?? 0 } else { 0 }
+        if n > 1 && n < 10 {
+            if entity(text[at + 1..at + n].clone()) is .Some(c) {
+                out.push(c)
+                at += n + 1
+                continue
+            }
+        }
+        out.push(text[at..at + size])
+        at += size
+    }
+    out
+}
+
+priv fn entity(name: str) -> Option<str> {
+    .Some(match name {
+        "amp" => "&"
+        "lt" => "<"
+        "gt" => ">"
+        "quot" => "\""
+        "apos" => "'"
+        "nbsp" => " "
+        "hellip" => "…"
+        "rarr" => "→"
+        "times" => "×"
+        _ => {
+            if !name.starts_with("#") || name.len() < 2 { return .None }
+            let hex = name.byte(1) == 'x' || name.byte(1) == 'X'
+            let code: u64 = 0
+            let first: u64 = if hex { 2 } else { 1 }
+            for i in first..name.len() {
+                let b = std.text.ascii_lower(name.byte(i))
+                let digit: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if hex && b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else { return .None }
+                code = code * (if hex { 16 } else { 10 }) + digit
+                if code > 0x10ffff { return .None }
+            }
+            if code < 32 || (code >= 0xd800 && code < 0xe000) { return .None }
+            let out = ""
+            out.push_char(std.text.Char(code.to_u32()))
+            out
+        }
+    })
+}
+
+/// A question of a form while it is read.
+priv struct Draft { name: str, question: model.Question }
+
+/// The state of reading a form.
+priv struct FormReader {
+    drafts: Vec<Draft> = [],
+    intro: Vec<str> = [],
+    /// The paragraphs after the first question, and the ones between a heading and its options.
+    outro: Vec<str> = [],
+    about: Vec<str> = [],
+    /// Whether the last paragraph is right before the next control, so that it can be its heading.
+    heads: bool = false,
+    legend: str = "",
+    /// The text since the last tag that started a new piece.
+    text: str = "",
+    /// The radio or checkbox inside the label that is open, as indexes into `drafts` and its choices.
+    control: Option<(u64, u64)> = .None,
+    /// The text field inside the label that is open.
+    field: Option<u64> = .None,
+    /// Controls that wait for a label with their ID.
+    waiting: Vec<(str, u64, u64)> = [],
+    label_for: str = "",
+    /// What yes and no are called on the cards, and whether a card is open.
+    yes: str = "Yes",
+    no: str = "No",
+    in_card: bool = false,
+    /// Whether the form has something that the village cannot fill in.
+    strange: bool = false,
+}
+
+/// The form of omp. Each `name` is one question.
+priv fn form_ask(id: str, html: str) -> Option<model.Ask> {
+    let f = FormReader {}
+    for token in move tokens(html) {
+        match token {
+            .Text { text } => f.text.push(text)
+            .Open { tag, attrs } => f.open(tag, attrs)
+            .Close { tag } => f.close(tag)
+        }
+    }
+    f.paragraph()
+    let FormReader { drafts, intro, outro, strange, .. } = move f
+    // Cards never stand next to other questions.
+    let cards = drafts.filter { d => d.question.kind == model.Kind.Card }.len()
+    if cards > 0 && cards < drafts.len() { strange = true }
+    let questions: Vec<model.Question> = []
+    for d in move drafts {
+        let Draft { question, .. } = move d
+        // A single checkbox without a heading is its own question.
+        if question.title.is_empty() && question.choices.len() == 1 { question.title = question.choices[0].label.clone() }
+        if question.kind == model.Kind.Many && question.choices.len() == 1 { question.other = false }
+        if question.title.is_empty() { strange = true }
+        questions.push(move question)
+    }
+    if questions.is_empty() { return .None }
+    .Some(model.Ask { id: id.clone(), intro: cut(std.text.join(intro, "\n"), 1500).to_owned(), outro: cut(std.text.join(outro, "\n"), 1500).to_owned(), questions, answerable: !strange })
+}
+
+/// Ends a piece of text outside the questions.
+priv fn FormReader.paragraph(mut f: FormReader) {
+    let text = collapse(f.text).trim()
+    f.text = ""
+    if text.is_empty() { return }
+    if f.in_card {
+        let last = f.drafts.len() - 1
+        if f.drafts[last].question.title.is_empty() {
+            f.drafts[last].question.title = text
+        } else {
+            f.drafts[last].question.detail = "${f.drafts[last].question.detail}\n$text".trim()
+        }
+        return
+    }
+    if !f.legend.is_empty() {
+        f.about.push(text)
+        return
+    }
+    f.say(text)
+}
+
+/// Adds a paragraph outside the questions, which can be the heading of the next one.
+priv fn FormReader.say(mut f: FormReader, move text: str) {
+    if f.drafts.is_empty() { f.intro.push(move text) } else { f.outro.push(move text) }
+    f.heads = true
+}
+
+priv fn FormReader.open(mut f: FormReader, tag: str, attrs: Vec<(str, str)>) {
+    match tag {
+        "fieldset" => {
+            f.paragraph()
+            f.legend = ""
+        }
+        "legend" => f.paragraph()
+        "label" => {
+            f.paragraph()
+            f.label_for = attr(attrs, "for") ?? ""
+            f.control = .None
+            f.field = .None
+        }
+        "input" => f.input(attrs)
+        "textarea" => f.add_field(attrs)
+        "select" => f.select(attrs)
+        "option" => {
+            f.text = ""
+            f.option_of(attrs)
+        }
+        "booldeck" => {
+            f.paragraph()
+            f.yes = attr(attrs, "yes") ?? "Yes"
+            f.no = attr(attrs, "no") ?? "No"
+        }
+        "card" => {
+            f.paragraph()
+            let choices: Vec<model.Choice> = [model.Choice { label: f.yes.clone() }, model.Choice { label: f.no.clone() }]
+            f.drafts.push(Draft { name: attr(attrs, "name") ?? "", question: model.Question { title: "", kind: .Card, choices } })
+            f.in_card = true
+        }
+        "p" | "div" | "li" | "ul" | "ol" | "h1" | "h2" | "h3" | "h4" | "tr" | "table" | "pre" | "svg" => f.paragraph()
+        "td" | "th" | "br" => f.text.push(" ")
+        _ => {}
+    }
+}
+
+priv fn FormReader.close(mut f: FormReader, tag: str) {
+    match tag {
+        "legend" => {
+            f.legend = collapse(f.text).trim()
+            f.text = ""
+        }
+        "fieldset" => {
+            f.paragraph()
+            f.explain()
+            f.legend = ""
+        }
+        "label" => f.end_label()
+        "card" => {
+            f.paragraph()
+            f.in_card = false
+        }
+        "option" => {
+            let text = collapse(f.text).trim()
+            f.text = ""
+            let last = f.drafts.len()
+            if last > 0 && !f.drafts[last - 1].question.choices.is_empty() {
+                let choices = f.drafts[last - 1].question.choices.len()
+                f.drafts[last - 1].question.choices[choices - 1].label = text
+            }
+        }
+        // The text between these tags is a start value or a drawing.
+        "textarea" | "svg" | "style" | "script" => { f.text = "" }
+        "p" | "div" | "li" | "h1" | "h2" | "h3" | "h4" | "tr" | "pre" => f.paragraph()
+        _ => {}
+    }
+}
+
+priv fn FormReader.end_label(mut f: FormReader) {
+    let text = collapse(f.text).trim()
+    f.text = ""
+    f.heads = false
+    if f.control.take() is .Some((d, c)) {
+        if !text.is_empty() { f.drafts[d].question.choices[c].label = text }
+        return
+    }
+    if f.field.take() is .Some(d) {
+        // The text before the field is its name already.
+        if f.drafts[d].question.title.is_empty() { f.drafts[d].question.title = text }
+        return
+    }
+    for (id, d, c) in f.waiting {
+        if id == f.label_for && !id.is_empty() {
+            f.drafts[d].question.choices[c].label = text
+            return
+        }
+    }
+    // A label before its text field.
+    if !text.is_empty() { f.say(text) }
+}
+
+/// The heading of a new question: the legend, or the paragraph right before it.
+priv fn FormReader.heading(mut f: FormReader) -> str {
+    if !f.legend.is_empty() { return f.legend.clone() }
+    if !f.heads { return "" }
+    f.heads = false
+    if f.drafts.is_empty() { f.intro.pop() ?? "" } else { f.outro.pop() ?? "" }
+}
+
+/// The index of the question with this name. It is added when it is new.
+priv fn FormReader.draft(mut f: FormReader, name: str, kind: model.Kind, other: bool) -> u64 {
+    if (f.drafts.find_index { d => d.name == name && !name.is_empty() }) is .Some(i) { return i }
+    let title = f.heading()
+    f.drafts.push(Draft { name: name.clone(), question: model.Question { title, kind, other } })
+    f.explain()
+    f.drafts.len() - 1
+}
+
+/// Gives the paragraphs below a heading to its question.
+priv fn FormReader.explain(mut f: FormReader) {
+    if f.about.is_empty() || f.drafts.is_empty() { return }
+    let last = f.drafts.len() - 1
+    f.drafts[last].question.detail = "${f.drafts[last].question.detail}\n${std.text.join(f.about, "\n")}".trim()
+    f.about.clear()
+}
+
+priv fn FormReader.input(mut f: FormReader, attrs: Vec<(str, str)>) {
+    let kind = attr(attrs, "type") ?? "text"
+    match kind {
+        "radio" | "checkbox" => {
+            let d = f.draft(attr(attrs, "name") ?? "", if kind == "radio" { .One } else { .Many }, true)
+            f.drafts[d].question.choices.push(model.Choice { label: attr(attrs, "value") ?? "", chosen: attr(attrs, "checked").is_some() })
+            let c = f.drafts[d].question.choices.len() - 1
+            f.control = .Some((d, c))
+            if attr(attrs, "id") is .Some(id) { f.waiting.push((id, d, c)) }
+        }
+        "hidden" | "submit" | "button" => {}
+        "file" | "range" | "color" => { f.strange = true }
+        _ => f.add_field(attrs)
+    }
+}
+
+priv fn FormReader.add_field(mut f: FormReader, attrs: Vec<(str, str)>) {
+    let label = collapse(f.text).trim()
+    f.text = ""
+    let title = if label.is_empty() { f.heading() } else { label }
+    f.drafts.push(Draft { name: attr(attrs, "name") ?? "", question: model.Question { title, kind: .Text } })
+    f.explain()
+    f.field = .Some(f.drafts.len() - 1)
+}
+
+priv fn FormReader.select(mut f: FormReader, attrs: Vec<(str, str)>) {
+    let label = collapse(f.text).trim()
+    f.text = ""
+    let title = if label.is_empty() { f.heading() } else { label }
+    let kind: model.Kind = if attr(attrs, "multiple").is_some() { .Many } else { .One }
+    f.drafts.push(Draft { name: attr(attrs, "name") ?? "", question: model.Question { title, kind } })
+    f.explain()
+    f.field = .Some(f.drafts.len() - 1)
+}
+
+priv fn FormReader.option_of(mut f: FormReader, attrs: Vec<(str, str)>) {
+    let last = f.drafts.len()
+    if last == 0 { return }
+    f.drafts[last - 1].question.choices.push(model.Choice { label: attr(attrs, "value") ?? "", chosen: attr(attrs, "selected").is_some() })
+}

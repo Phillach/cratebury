@@ -1,0 +1,389 @@
+namespace fleet
+
+priv const OMP_SCREEN: str = "
+ Some text before.
+╭── Ask · 1 of 3 answered ─────────────────────────╮
+│ Pick wisely.                                     │
+│                                                  │
+│ Which one is the best for a long                 │
+│ title?                                           │
+│   ○ One with a label that the terminal           │
+│     breaks                                       │
+│ ❯ ◉ Two                                          │
+│   ○ Other: type your own                         │
+│                                                  │
+│ ○ Which toppings?                                │
+│    Cheese   Olives                               │
+│                                                  │
+│   Submit                                         │
+╰──────────────────────────────────────────────────╯
+"
+
+priv const OMP_TEXT: str = "
+╭── Ask · 2 of 3 answered ─────────────────────────╮
+│ ✓ Which one?                                     │
+│    One   ✓ Two                                   │
+│                                                  │
+│ ❯ Your note                                      │
+│   │ hey there                                    │
+│   │                                              │
+│                                                  │
+│   Submit                                         │
+╰──────────────────────────────────────────────────╯
+"
+
+priv const CLAUDE_SCREEN: str = "
+❯ An old message with ❯ signs
+────────────────────────────────────────
+  Ask  Color ✔   Toppings   Submit
+
+  Which toppings?
+  ❯ 1. [✔] Cheese
+           Melted and salty.
+    2. [ ] Olives
+           Briny 3. and sharp.
+    3. [ ] Type something else
+       Next
+
+  ↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel
+"
+
+test "the form of omp shows its focused question without line breaks" {
+    let view = form_on(OMP_SCREEN, .Omp) ?? FormView {}
+    assert view.title == "Whichoneisthebestforalongtitle?" && view.cursor == .Some(1)
+    assert view.rows == [
+        FormRow { text: "Onewithalabelthattheterminalbreaks", mark: .Some(false) }, FormRow { text: "Two", mark: .Some(true) }, FormRow { text: "Other:typeyourown", mark: .Some(false) }
+    ]
+    let field = form_on(OMP_TEXT, .Omp) ?? FormView {}
+    assert field.title == "Yournote" && field.rows.is_empty() && field.all == "Yournoteheythere"
+}
+
+test "the form of Claude Code shows its options and the row that goes on" {
+    let view = form_on(CLAUDE_SCREEN, .Claude) ?? FormView {}
+    assert view.title == "Whichtoppings?" && view.cursor == .Some(0) && view.rows.len() == 4
+    assert view.rows[0] == FormRow { text: "CheeseMeltedandsalty.", mark: .Some(true) }
+    assert view.rows[1].mark == .Some(false) && view.rows[3] == FormRow { text: "Next", mark: .None }
+}
+
+test "a screen without a form, or with half of one, has no form" {
+    for harness in [model.Harness.Omp, .Claude, .Pi] {
+        assert form_on("", harness).is_none()
+        assert form_on("just text\n❯ hello\n", harness).is_none()
+    }
+    assert form_on(CLAUDE_SCREEN.replace("↑/↓", ""), .Claude).is_none()
+    assert form_on(OMP_SCREEN.replace("╰", ""), .Omp).is_none()
+}
+
+test "the input box is between the last two rules" {
+    let rule = "────────────────────────────────────────"
+    assert input_on("text\n$rule\n❯ \n$rule\n status") == .Some("")
+    assert input_on("$rule\nold\n$rule\n❯ my draft\n  more\n$rule\n status") == .Some("mydraftmore")
+    assert input_on("no rules") == .None
+    assert input_on("$rule\n") == .None
+}
+
+/// A small copy of the omp form with two questions, that reacts to keys.
+priv struct Fake { at: u64 = 0, row: u64 = 0, one: u64 = 0, many: [bool; 3] = [false; 3], text: str = "", sent: bool = false, keys: str = "" }
+
+priv fn point(on: bool) -> str { if on { "❯" } else { " " } }
+
+priv fn Fake.screen(f: Fake) -> str {
+    if f.sent { return "done" }
+    let out = "╭── Ask · 1 of 2 answered ──╮\n"
+    if f.at == 0 {
+        out.push("│ Color?\n")
+        for i in 0..2u64 { out.push("│ ${point(f.row == i)} ${if f.one == i { "◉" } else { "○" }} ${["Red", "Blue"][i]}\n") }
+        out.push("│ ${point(f.row == 2)} ○ Other: type your own\n│\n│ ○ Extras?\n│   A  B\n")
+    } else {
+        out.push("│ ✓ Color?\n│   Red  Blue\n│\n")
+        if f.at == 1 {
+            out.push("│ Extras?\n")
+            for i in 0..2u64 { out.push("│ ${point(f.row == i)} ${if f.many[i] { "☑" } else { "☐" }} ${["A", "B"][i]}\n") }
+            out.push("│ ${point(f.row == 2)} ${if f.many[2] && f.text.is_empty() { "☐ Other:" } else if f.many[2] { "☑ Other: ${f.text}" } else { "☐ Other: type your own" }}\n")
+        }
+    }
+    out.push("│\n│ ${point(f.at == 2)} Submit\n╰──╯")
+    out
+}
+
+priv layer FakeTerminal(state: std.sync.Mutex<Fake>, label: str): Terminal {
+    fn look() -> str fails { Stuck } { state.with { mut f => f.screen().replace("Blue", label) } }
+    fn write(text: str) fails { Stuck } { state.with { mut f => f.text.push(text) } }
+    fn press(key: str) fails { Stuck } {
+        state.with { mut f =>
+            f.keys.push("$key ")
+            match key {
+                "down" => { f.row = std.num.min<u64>(f.row + 1, 2) }
+                "up" => { f.row = f.row.saturating_sub(1) }
+                "tab" => {
+                    f.at = std.num.min<u64>(f.at + 1, 2)
+                    f.row = 0
+                }
+                "space" => { f.many[f.row] = !f.many[f.row] }
+                "enter" => {
+                    if f.at == 2 { f.sent = true }
+                    if f.at == 0 { f.one = f.row }
+                    f.at += 1
+                    f.row = 0
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn fake_ask() -> model.Ask {
+    model.Ask {
+        id: "a"
+        questions: [
+            model.Question { title: "Color?", kind: .One, choices: [model.Choice { label: "Red" }, model.Choice { label: "Blue" }], other: true }
+            model.Question { title: "Extras?", kind: .Many, choices: [model.Choice { label: "A" }, model.Choice { label: "B" }], other: true }
+        ]
+    }
+}
+
+/// Fills in the fake form, and returns whether that worked.
+priv fn try_fill(state: std.sync.Mutex<Fake>, label: str, answers: Vec<model.Answer>) -> bool needs { std.sys.Clock } {
+    provide { FakeTerminal(state, label) } {
+        try { fill_form(fake_ask(), .Omp, answers)?; true } catch { Stuck { .. } => false }
+    }
+}
+
+test "a form is filled in and sent with the chosen options and the own text" {
+    let state = std.sync.Mutex.new(Fake {})
+    let sent = provide { std.sys.Clock.Live } { try_fill(state, "Blue", [model.Answer { picks: [1] }, model.Answer { picks: [0], text: "Hot sauce" }]) }
+    let f = std.sync.Mutex.into_inner(move state)
+    assert sent && f.sent && f.one == 1 && f.many == [true, false, true] && f.text == "Hot sauce"
+}
+
+test "nothing is pressed when the options in the terminal are different" {
+    let state = std.sync.Mutex.new(Fake {})
+    let stopped = provide { std.sys.Clock.Live } { !try_fill(state, "Green", [model.Answer { picks: [1] }, model.Answer {}]) }
+    let f = std.sync.Mutex.into_inner(move state)
+    assert stopped && !f.sent && f.keys == ""
+}
+
+test "the questions of an omp form" {
+    let html = "<form><p>Pick <b>wisely</b> &amp; fast.</p><p>Which one?</p><label><input type=\"radio\" name=\"w\" value=\"1\" checked> One &lt;b&gt; (recommended)</label><label><input type=radio name=w value=2> Two</label>
+      <fieldset><legend>Extras?</legend><label><input type='checkbox' name='x' value='a'> A</label><label><input type='checkbox' name='x' value='b'> B</label></fieldset>
+      <label>Your note <textarea name=\"n\">old</textarea></label><label>Size <select name=s><option>S</option><option selected>M</option></select></label>
+      <label><input type=\"checkbox\" name=\"ok\"> I agree</label></form>"
+    let ask = form_ask("id", html) ?? model.Ask { id: "", questions: [] }
+    assert ask.answerable && ask.intro == "Pick wisely & fast."
+    let titles = [q.title.clone() for q in ask.questions]
+    assert titles == ["Which one?", "Extras?", "Your note", "Size", "I agree"]
+    assert ask.questions[0].choices[0] == model.Choice { label: "One <b> (recommended)", chosen: true } && ask.questions[0].other
+    assert ask.questions[1].kind == model.Kind.Many && ask.questions[1].choices.len() == 2
+    assert ask.questions[2].kind == model.Kind.Text
+    assert ask.questions[3].choices[1] == model.Choice { label: "M", chosen: true } && !ask.questions[3].other
+    assert ask.questions[4].choices.len() == 1 && !ask.questions[4].other
+}
+
+test "the cards of an omp form are questions with yes and no" {
+    let html = "<form><p>Which findings?</p><booldeck yes=\"Fix\" no=\"Ignore\"><card name=\"a\"><p>N+1 queries</p></card><card name=b><img src=x.png alt=y><h3>Badge lags</h3><p>Only on slow networks.</p><p>Not often.</p></card></booldeck></form>"
+    let ask = form_ask("id", html) ?? model.Ask { id: "", questions: [] }
+    assert ask.answerable && ask.intro == "Which findings?" && ask.questions.len() == 2
+    assert ask.questions[1].title == "Badge lags" && ask.questions[1].detail == "Only on slow networks.\nNot often." && ask.questions[1].kind == model.Kind.Card
+    assert ask.questions[0].choices == [model.Choice { label: "Fix" }, model.Choice { label: "Ignore" }]
+    let plain = form_ask("id", "<booldeck><card name=a>Merge it?</card></booldeck>") ?? ask
+    assert plain.questions[0].title == "Merge it?" && plain.questions[0].choices[0].label == "Yes"
+}
+
+priv const CARD_SCREEN: str = "
+╭─ Ask · 2 of 3 ─────────────────────────────╮
+│ ♥ Fix  N+1 queries in /orders              │
+│        .=====#%#%#%#%#####*#*-             │
+│        #.,.,.. Badge count lags . #        │
+│        %.,.,.,.. after logout ....*        │
+│                 ● ◉ ○                      │
+│  ← Ignore · → Fix · ↑ note · s skip · ↓ back │
+╰────────────────────────────────────────────╯
+"
+
+test "a card on the screen shows its number, its words and the choice before" {
+    let view = cards_on(CARD_SCREEN) ?? CardView { at: 0, of: 0, text: "", before: "", noting: true, ends: true }
+    assert view.at == 2 && view.of == 3 && !view.noting && !view.ends && squash(view.before).starts_with("♥Fix")
+    assert has_words(view.text, "Badge count lags after logout") && !has_words(view.text, "logout after") && !has_words(view.text, "")
+    assert cards_on(OMP_SCREEN).is_none() && form_on(CARD_SCREEN, .Omp).is_none() && cards_on("").is_none()
+    let noting = cards_on(CARD_SCREEN.replace("← Ignore · → Fix · ↑ note · s skip · ↓ back", "x save · blank removes · y keep"))
+    assert (noting ?? view).noting
+    let end = cards_on(CARD_SCREEN.replace("← Ignore · → Fix · ↑ note · s skip · ↓ back", "x send · ↓ back"))
+    assert (end ?? view).ends
+}
+
+test "a form that mixes cards with other questions needs the terminal, and broken HTML does no harm" {
+    let mixed = form_ask("id", "<form><p>Which?</p><booldeck><card name=a><p>Fix it</p></card></booldeck><input type=radio name=q value=x></form>")
+    assert !(mixed ?? model.Ask { id: "", questions: [] }).answerable
+    for html in ["", "<", "<form", "<input type=\"radio", "</label><legend>", "<option>x</option>", "<card>", "</card><card></card>", "<card><label>x</label>", "&#x110000;&#;&", "<label><input type=checkbox>"] { let _ = form_ask("id", html) }
+}
+
+test "control characters never reach the terminal" {
+    assert plain_text(" a\u{1b}[31mb\u{7f}\u{9b}c\r\nd\te ", false) == "a[31mbc  d e"
+    assert plain_text("a\n\nb\u{3}", true) == "a\n\nb"
+}
+
+test "a question that is not saved yet comes from the screen of Claude Code" {
+    let many = screen_ask(CLAUDE_SCREEN) ?? model.Ask { id: "", questions: [] }
+    assert many.step && many.questions[0] == model.Question {
+        title: "Which toppings?", kind: .Many, other: true
+        choices: [model.Choice { label: "Cheese", description: "Melted and salty." }, model.Choice { label: "Olives", description: "Briny 3. and sharp." }]
+    }
+    let rule = "────────────────────────────────────────"
+    let one = screen_ask("$rule\n  Ask · Drink\n\n  Tea or coffee, and\n  how much?\n    1. Tea ✔\n  ❯ 2. Coffee (Recommended)\n       A cup.\n    3. my own\n\n  ↑/↓ to navigate") ?? many
+    assert one.questions[0].title == "Tea or coffee, and how much?" && one.questions[0].kind == model.Kind.One
+    assert one.questions[0].choices == [model.Choice { label: "Tea" }, model.Choice { label: "Coffee (Recommended)", description: "A cup.", chosen: true }]
+    let end = screen_ask("$rule\n  Ask  A ✔  Submit\n\n  A:  Tea\n\n  ❯ 1. Submit answers\n    2. Cancel\n\n  ↑/↓ to navigate") ?? many
+    assert end.questions[0].choices.len() == 2 && !end.questions[0].other && end.questions[0].choices[0].chosen
+    assert screen_ask("$rule\n  Do you want to run this?\n  ❯ 1. Yes\n    2. No\n\n  ↑/↓ to navigate").is_none()
+}
+
+/// A small copy of the cards of omp. It starts in the middle, as when the user swiped some of them already.
+priv struct Deck { at: u64, of: u64, told: str = "", notes: str = "", noting: bool = false, counts: [u64; 3] = [0; 3], keys: str = "", sent: bool = false }
+
+priv fn Deck.screen(d: Deck) -> str {
+    if d.sent { return "done" }
+    let ends = d.at > d.of
+    let foot = if d.noting { "x save · blank removes · y keep" } else if ends { "x send · ↓ back" } else { "← No · → Yes · ↑ note · s skip" }
+    let card = if ends {
+        if d.of > 1 { "That's every card .. ${d.counts[0]} Yes · ${d.counts[1]} No · ${d.counts[2]} skipped" } else { "That's every card" }
+    } else {
+        ".,., Card ${d.at} .,.\n│ ✎ ${d.notes} │"
+    }
+    "╭─ Ask · ${std.num.min<u64>(d.at, d.of)} of ${d.of} ───╮\n│ ${d.told} │\n│ $card │\n│ $foot │\n╰───╯"
+}
+
+priv layer DeckTerminal(state: std.sync.Mutex<Deck>): Terminal {
+    fn look() -> str fails { Stuck } { state.with { mut d => d.screen() } }
+    fn write(text: str) fails { Stuck } { state.with { mut d => d.notes.push(text) } }
+    fn press(key: str) fails { Stuck } {
+        state.with { mut d =>
+            d.keys.push("$key ")
+            match key {
+                "down" => {
+                    d.at -= 1
+                    d.counts = [0; 3]
+                }
+                "up" => { d.noting = true }
+                "enter" => if d.noting { d.noting = false } else if d.at > d.of { d.sent = true }
+                _ => {
+                    let way: u64 = if key == "right" { 0 } else if key == "left" { 1 } else { 2 }
+                    d.counts[way] += 1
+                    d.told = ["♥ Yes", "✕ No", "» Skipped"][way].clone()
+                    d.at += 1
+                    d.notes = ""
+                }
+            }
+        }
+    }
+}
+
+priv fn play_deck(state: std.sync.Mutex<Deck>, cards: u64, answers: Vec<model.Answer>) -> bool needs { std.sys.Clock } {
+    let questions: Vec<model.Question> = []
+    for i in 0..cards { questions.push(model.Question { title: "Card ${i + 1}", kind: .Card, choices: [model.Choice { label: "Yes" }, model.Choice { label: "No" }] }) }
+    provide { DeckTerminal(state) } {
+        try { fill_form(model.Ask { id: "a", questions }, .Omp, answers)?; true } catch { Stuck { .. } => false }
+    }
+}
+
+test "cards are answered from the first one, also when some were done in the terminal" {
+    let three = std.sync.Mutex.new(Deck { at: 3, of: 3 })
+    let one = std.sync.Mutex.new(Deck { at: 2, of: 1 })
+    provide { std.sys.Clock.Live } {
+        assert play_deck(three, 3, [model.Answer { picks: [0] }, model.Answer { picks: [1], text: "my note" }, model.Answer {}])
+        assert play_deck(one, 1, [model.Answer { picks: [1] }])
+    }
+    let d = std.sync.Mutex.into_inner(move three)
+    assert d.sent && d.counts == [1, 1, 1] && d.keys == "down down right up enter left s enter "
+    let single = std.sync.Mutex.into_inner(move one)
+    assert single.sent && single.keys == "down left enter "
+}
+
+priv const EXPLAINED: str = "
+╭─ Ask · 1 of 2 answered ──────────────────────────╮
+│ Two choices are yours.                           │
+│                                                  │
+│ ✓ 1. How to upload?                              │
+│    ✓ Private: you…   Public: at once…            │
+│                                                  │
+│ 2. Audience of every                             │
+│ upload                                           │
+│ A legal matter, see 1. How to upload?            │
+│ It turns off comments.                           │
+│ ❯ ○ Not made for kids                            │
+│   ○ Made for kids                                │
+│   ○ Other: type your own                         │
+│                                                  │
+│ More text after the questions.                   │
+│                                                  │
+│   Submit                                         │
+╰──────────────────────────────────────────────────╯
+"
+
+test "a question with an explanation below its title is found on the screen" {
+    let html = "<form><p>Two choices are yours.</p><fieldset><legend>1. How to upload?</legend><label><input type=radio name=a value=x checked> Private: you publish it</label><label><input type=radio name=a value=y> Public: at once</label></fieldset>
+      <fieldset><legend>2. Audience of every upload</legend><p>A legal matter, see 1. How to upload?</p><p>It turns off comments.</p><label><input type=radio name=b value=n> Not made for kids</label><label><input type=radio name=b value=y> Made for kids</label></fieldset>
+      <p>More text after the questions.</p></form>"
+    let ask = form_ask("id", html) ?? model.Ask { id: "", questions: [] }
+    assert ask.intro == "Two choices are yours." && ask.outro == "More text after the questions."
+    assert ask.questions.len() == 2 && ask.questions[1].detail == "A legal matter, see 1. How to upload?\nIt turns off comments." && ask.questions[0].detail == ""
+    let f = Filler { ask, harness: .Omp }
+    let view = form_on(EXPLAINED, .Omp) ?? FormView {}
+    assert f.place(view) == .Some(1) && view.cursor == .Some(0) && view.rows.len() == 3
+    // An empty line in the explanation makes no difference.
+    let gap = form_on(EXPLAINED.replace("│ It turns off", "│ │\n│ It turns off"), .Omp) ?? FormView {}
+    assert f.place(gap) == .Some(1)
+    // A form with one question has no count.
+    assert form_on(EXPLAINED.replace("Ask · 1 of 2 answered", "Ask"), .Omp) == form_on(EXPLAINED, .Omp)
+    let other = form_on(EXPLAINED.replace("Made for kids", "Made for all"), .Omp) ?? FormView {}
+    assert f.place(other).is_none()
+}
+
+test "the scroll bar of a tall form is not a part of its text" {
+    let bar = EXPLAINED.replace("  │\n", "█ │\n")
+    let plain = form_on(EXPLAINED, .Omp) ?? FormView {}
+    assert bar.contains("█") && form_on(bar, .Omp) == .Some(plain.clone())
+    assert form_on(EXPLAINED.replace("  │\n", "│ │\n"), .Omp) == .Some(plain)
+}
+
+test "options that a small pane leaves out of sight still count" {
+    let q = model.Question { title: "Where?", kind: .One, choices: [model.Choice { label: "Here: in the village" }, model.Choice { label: "There" }, model.Choice { label: "Nowhere" }], other: true }
+    let f = Filler { ask: model.Ask { id: "a", questions: [q.clone()] }, harness: .Omp }
+    let top = f.complete(form_on("╭─ Ask ──╮\n│ Where? │\n│ ❯ ○ Here: in █ │\n╰──╯", .Omp) ?? FormView {})
+    assert top.rows.len() == 4 && top.cursor == .Some(0) && f.place(top) == .Some(0) && has_options(top, q)
+    let end = f.complete(form_on("╭─ Ask ──╮\n│ village │\n│ ○ Nowhere │\n│ ❯ ○ Other: type your own │\n╰──╯", .Omp) ?? FormView {})
+    assert end.rows.len() == 4 && end.cursor == .Some(3) && end.rows[1].mark.is_none() && f.place(end) == .Some(0)
+    // Two questions with the same options and no title in sight: it does not guess.
+    let twice = Filler { ask: model.Ask { id: "a", questions: [q.clone(), model.Question { title: "When?", ..q.clone() }] }, harness: .Omp }
+    let unsure = twice.complete(form_on("╭─ Ask ──╮\n│ ○ There │\n│ ❯ ○ Nowhere │\n╰──╯", .Omp) ?? FormView {})
+    assert unsure.rows.len() == 2 && twice.place(unsure).is_none()
+}
+
+/// A form of omp with one question, which is sent with its answer.
+priv layer OneQuestion(state: std.sync.Mutex<str>): Terminal {
+    fn look() -> str fails { Stuck } {
+        state.with { mut s =>
+            if s.ends_with("[enter]") { "done" } else {
+                let at = s.contains("[down]")
+                "╭─ Ask ──╮\n│ Color? │\n│ ${if at { " " } else { "❯" }} ○ Red │\n│ ${if at { "❯" } else { " " }} ○ Other: ${s.replace("[down]", "").replace("[space]", "")} │\n│ │\n│ Submit │\n╰──╯"
+            }
+        }
+    }
+    fn write(text: str) fails { Stuck } { state.with { mut s => s.push(text) } }
+    fn press(key: str) fails { Stuck } { state.with { mut s => s.push("[$key]") } }
+}
+
+priv fn send_one(state: std.sync.Mutex<str>, ask: model.Ask, a: model.Answer) -> bool needs { std.sys.Clock } {
+    provide { OneQuestion(state) } {
+        try { fill_form(ask, .Omp, [a.clone()])?; true } catch { Stuck { .. } => false }
+    }
+}
+
+test "a form with one question is sent with its answer" {
+    let ask = model.Ask { id: "a", questions: [model.Question { title: "Color?", kind: .One, choices: [model.Choice { label: "Red" }], other: true }] }
+    for (answer, keys) in [(model.Answer { text: "Light blue" }, "[down][space]Light blue[enter]"), (model.Answer { picks: [0] }, "[enter]")] {
+        let state = std.sync.Mutex.new("")
+        let sent = provide { std.sys.Clock.Live } { send_one(state, ask, answer) }
+        let pressed = std.sync.Mutex.into_inner(move state)
+        assert sent && pressed == keys
+    }
+}

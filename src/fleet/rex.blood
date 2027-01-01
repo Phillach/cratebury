@@ -1,0 +1,368 @@
+/// The panes of the Rex terminal app, and the command that brings one to the front.
+namespace fleet
+
+priv const SNAPSHOT_MS: i64 = 2000
+priv const RETAIN_MS: i64 = 10_000
+priv const REX_APP_BIN: str = "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+priv const REX_APP_ID: str = "com.superlogical.rex"
+
+@derive(Eq, Show)
+pub struct Proc { pub pid: i64, pub name: str, pub argv0: str, pub cwd: str }
+
+/// A status that a program reported for its pane.
+@derive(Eq, Show)
+pub struct Report {
+    pub harness: model.Harness,
+    pub pid: i64,
+    pub owner: str,
+    pub state: str,
+    pub message: str,
+    /// What a blocked session waits for.
+    pub reason: str,
+    pub updated_at: Option<i64>,
+}
+
+@derive(Eq, Show)
+pub struct Pane {
+    pub session_id: str,
+    pub session_label: Option<str>,
+    pub block_id: str,
+    pub window_id: str,
+    pub title: str,
+    /// The foreground process, its ancestors, then the child of the terminal. Each PID once.
+    pub chain: Vec<Proc>,
+    pub reports: Vec<Report>,
+}
+
+pub struct Snapshot {
+    pub panes: Vec<Pane>,
+    /// Whether Rex ever answered. From then on, only sessions in Rex count.
+    pub read: bool,
+}
+
+@derive(Eq, Show)
+pub enum Focus {
+    Done { switched: bool, hint: Option<str> }
+    Failed { error: str }
+}
+
+@derive(Show)
+priv struct RexFailure { message: str }
+
+priv struct RexState {
+    available: bool = false,
+    checked_at: Option<i64> = .None,
+    tried_at: Option<i64> = .None,
+    answered_at: Option<i64> = .None,
+    panes: Vec<Pane> = [],
+}
+
+/// The `rex` command line tool. Shared by the poll loop and the pane focus. Release it with `close`.
+pub struct Rex {
+    bin: str,
+    opener: str,
+    env: Vec<str>,
+    state: std.sync.Mutex<RexState>,
+    /// Held while the village types, so that two answers never mix.
+    typing: std.sync.Mutex<()>,
+    /// Counts the finished refreshes, so that callers that waited for one do not start another.
+    rounds: std.sync.Atomic<u64>,
+}
+
+/// `opener` is the program that brings an app to the front, like `/usr/bin/open`.
+pub fn Rex.new(bin: str, opener: str, move env: Vec<str>) -> Rex {
+    Rex {
+        bin: bin.clone()
+        opener: opener.clone()
+        env
+        state: std.sync.Mutex.new(RexState {})
+        typing: std.sync.Mutex.new(())
+        rounds: std.sync.Atomic.new<u64>(0)
+    }
+}
+
+/// Finds `rex` in `REX_BIN_DIR`, in `PATH`, or in the Rex app.
+pub fn Rex.find() -> Rex needs { std.sys.Env, std.sys.Fs } {
+    let dirs: Vec<str> = [std.sys.Env.var("REX_BIN_DIR") ?? ""]
+    for dir in std.text.split(std.sys.Env.var("PATH") ?? "", ":") { dirs.push(dir.clone()) }
+    let bin: str = "rex"
+    let places: Vec<str> = []
+    for dir in dirs {
+        if !dir.is_empty() { places.push(std.path.join(dir, "rex")) }
+    }
+    places.push(std.path.join(std.sys.home_dir() ?? "", REX_APP_BIN))
+    for place in places {
+        if std.sys.Fs.exists(place) ?? false {
+            bin = place.clone()
+            break
+        }
+    }
+    Rex.new(bin, "/usr/bin/open", rex_env())
+}
+
+/// The village always names its targets. The `REX_SESSION` and `REX_BLOCK` of the pane that started
+/// it become stale when that pane closes, and then they make every `rex do` fail.
+priv fn rex_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let key: str = std.bytes.to_str(entry.key) catch { std.Malformed { .. } => continue }
+        let value: str = std.bytes.to_str(entry.value) catch { std.Malformed { .. } => continue }
+        if key != "REX_SESSION" && key != "REX_BLOCK" { out.push("$key=$value") }
+    }
+    out
+}
+
+pub fn Rex.close(move r: Rex) {
+    let Rex { state, typing, .. } = move r
+    let _ = std.sync.Mutex.into_inner(move typing)
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+/// The open panes. Asks Rex at most once every 2 s. When Rex fails, the last answer stays valid until
+/// it is 10 s old.
+pub fn Rex.panes(r: Rex) -> Snapshot needs { std.sys.Process, std.sys.Clock } {
+    let seen = r.rounds.load(.Acquire)
+    r.state.with { mut state =>
+        if r.rounds.load(.Acquire) == seen {
+            r.refresh(mut state)
+            let _ = r.rounds.fetch_add(1, .AcqRel)
+        }
+        let fresh = if state.answered_at is .Some(at) { monotonic_ms() - at < RETAIN_MS } else { false }
+        Snapshot { panes: if fresh { state.panes.clone() } else { [] }, read: state.answered_at.is_some() }
+    }
+}
+
+priv fn monotonic_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+priv fn is_due(last: Option<i64>, now: i64) -> bool {
+    if last is .Some(at) { now - at >= SNAPSHOT_MS } else { true }
+}
+
+priv fn Rex.refresh(r: Rex, mut state: RexState) needs { std.sys.Process, std.sys.Clock } {
+    if !state.available {
+        if !is_due(state.checked_at, monotonic_ms()) { return }
+        state.checked_at = .Some(monotonic_ms())
+        state.available = (try r.call(["--help"], 3, "")).is_ok()
+        if !state.available { return }
+    }
+    if !is_due(state.tried_at, monotonic_ms()) { return }
+    state.tried_at = .Some(monotonic_ms())
+    let output: str = r.call(["--autostart=false", "do", "-", "--json"], 5, REX_SNAPSHOT) catch { RexFailure { .. } => return }
+    if parse_panes(output) is .Some(panes) {
+        state.panes = move panes
+        state.answered_at = .Some(monotonic_ms())
+    }
+}
+
+priv fn Rex.call(r: Rex, move args: Vec<str>, seconds: u64, input: str) -> str needs { std.sys.Process } fails { RexFailure } {
+    let cmd = std.sys.Command { args, env: .Some(r.env.clone()), timeout_ns: seconds * 1_000_000_000, ..std.sys.command(r.bin) }
+    let output: std.sys.Output = try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: if input.is_empty() { .Null } else { .Pipe }, ..std.sys.SpawnOptions.piped() })?
+        // A program that exits early closes its input, and its exit status says why.
+        if !input.is_empty() { child.write_all(input) ?? () }
+        child.close_stdin()
+        std.sys.IoChild.close(move child)?
+    } catch {
+        e => fail RexFailure { message: "$e" }
+    }
+    if output.status == std.sys.Exit.Code(0) { return output.stdout }
+    let message = output.stderr.trim()
+    fail RexFailure { message: if message.is_empty() { "rex stopped without an answer" } else { message } }
+}
+
+/// The panes in the answer of Rex, or nothing when it is not a list. Lua writes an empty list as `{}`.
+priv fn parse_panes(output: str) -> Option<Vec<Pane>> {
+    let v: std.json.Value = std.json.Value.parse(output) catch { std.json.Bad { .. } => return .None }
+    if !v.is_array() && !(v.is_object() && v.len() == 0) { return .None }
+    let panes: Vec<Pane> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(pane) && pane.is_object() { panes.push(pane_of(pane)) }
+    }
+    .Some(move panes)
+}
+
+priv fn pane_of(v: std.json.Value) -> Pane {
+    let chain: Vec<Proc> = []
+    add_proc(mut chain, v.get_view("process"))
+    for ancestor in items_at(v, "ancestors") { add_proc(mut chain, .Some(ancestor)) }
+    add_proc(mut chain, v.get_view("child"))
+    let reports: Vec<Report> = []
+    for record in items_at(v, "status") {
+        if report_of(record) is .Some(report) { reports.push(move report) }
+    }
+    Pane {
+        session_id: text_at(v, "session_id")
+        session_label: if v.get_view("session_label") is .Some(label) { label.as_str() } else { .None }
+        block_id: text_at(v, "block_id")
+        window_id: text_at(v, "window_id")
+        title: text_at(v, "title")
+        chain
+        reports
+    }
+}
+
+priv fn add_proc(mut chain: Vec<Proc>, process: Option<view std.json.Value>) {
+    let .Some(v) = process else { return }
+    let pid = whole_at(v, "pid")
+    if pid <= 0 { return }
+    for known in chain {
+        if known.pid == pid { return }
+    }
+    chain.push(Proc { pid, name: text_at(v, "name"), argv0: text_at(v, "argv0"), cwd: text_at(v, "cwd") })
+}
+
+/// The integer under `key`, or 0.
+priv fn whole_at(v: std.json.Value, key: str) -> i64 {
+    let .Some(field) = v.get_view(key) else { return 0 }
+    field.as_i64() ?? 0
+}
+
+/// The status of a main session. Records with an ID belong to something inside the session.
+priv fn report_of(v: std.json.Value) -> Option<Report> {
+    if v.get_view("id") is .Some(id) && !id.is_null() && id.as_str() != Option.Some("") { return .None }
+    let app = if v.get_view("app").is_some() { text_at(v, "app") } else { text_at(v, "effective_app") }
+    let harness: model.Harness = match std.text.ascii_lower_str(app) {
+        "claude-code" => .Claude
+        "pi" => .Pi
+        "omp" => .Omp
+        _ => return .None
+    }
+    let .Some(owner) = v.get_view("owner") else { return .None }
+    let name = text_at(owner, "name")
+    if name.is_empty() { return .None }
+    .Some(Report {
+        harness
+        pid: whole_at(owner, "pid")
+        owner: name
+        state: text_at(v, "state")
+        message: text_at(v, "msg")
+        reason: text_or(v, "kind", text_at(v, "reason"))
+        updated_at: time_at(v, "updated_at")
+    })
+}
+
+// Answers
+
+/// The question that Claude Code shows in this pane.
+fn Rex.screen_ask(r: Rex, block: str) -> Option<model.Ask> needs { std.sys.Process } {
+    let screen: str = r.type_call(["capture", "-s", block.clone(), "-b", block.clone(), "--trim"], "") catch { Stuck { .. } => return .None }
+    screen_ask(screen)
+}
+
+priv layer Terminal.Rex(rex: Rex, block: str): Terminal needs { std.sys.Process } {
+    fn look() -> str fails { Stuck } { rex.type_call(["capture", "-s", block.clone(), "-b", block.clone(), "--trim"], "")? }
+    fn press(key: str) fails { Stuck } { let _ = rex.type_call(["send-key", "-s", block.clone(), "-b", block.clone(), key.clone()], "")? }
+    fn write(text: str) fails { Stuck } { let _ = rex.type_call(["send", "-s", block.clone(), "-b", block.clone()], text)? }
+}
+
+priv fn Rex.type_call(r: Rex, move args: Vec<str>, input: str) -> str needs { std.sys.Process } fails { Stuck } {
+    r.call(move args, 5, input) catch { RexFailure { message } => fail Stuck { message: if is_closed(message) { "This session is closed, so nothing was sent." } else { "Rex cannot reach this pane: $message" } } }
+}
+
+/// The text without characters that a terminal reads as commands. Line breaks stay only when `breaks` is on.
+priv fn plain_text(text: str, breaks: bool) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c == 10 && breaks { out.push("\n") } else if is_space(c) { out.push(" ") } else if c >= 32 && !(c >= 0x7f && c < 0xa0) { out.push_char(c) }
+    }
+    out.trim()
+}
+
+/// Fills in the form that the main session `asker` shows, and sends it.
+pub fn Rex.answer(r: Rex, asker: model.Member, answers: Vec<model.Answer>) needs { std.sys.Process, std.sys.Clock } fails { Stuck } {
+    let .Some(ask) = asker.ask else { fail Stuck { message: "This question is answered already." } }
+    let .Some(link) = asker.rex else { fail Stuck { message: "This session does not run in Rex." } }
+    if !ask.answerable { fail Stuck { message: "This form only works in the terminal." } }
+    let clean: Vec<model.Answer> = []
+    for i in 0..ask.questions.len() {
+        let q = ask.questions[i]
+        let a = if i < answers.len() { answers[i].clone() } else { model.Answer {} }
+        for pick in a.picks { if pick >= q.choices.len() { fail Stuck { message: CHANGED } } }
+        let text = plain_text(a.text, false)
+        if !text.is_empty() && q.kind is .One | .Many && !q.other { fail Stuck { message: CHANGED } }
+        clean.push(model.Answer { picks: a.picks, text })
+    }
+    let stuck: Option<Stuck> = r.typing.with { _ =>
+        provide { Terminal.Rex(r, link.block_id) } {
+            try { fill_form(ask, asker.harness, clean)?; .None } catch { s => .Some(s) }
+        }
+    }
+    if stuck is .Some(s) { fail s }
+}
+
+/// Sends a message to a main session that waits for one.
+pub fn Rex.reply(r: Rex, to: model.Member, text: str) needs { std.sys.Process, std.sys.Clock } fails { Stuck } {
+    let .Some(link) = to.rex else { fail Stuck { message: "This session does not run in Rex." } }
+    if to.status is .Running | .Asking { fail Stuck { message: "This agent does not wait for a message now." } }
+    let message = plain_text(text, true)
+    if message.is_empty() { fail Stuck { message: "The message is empty." } }
+    let stuck: Option<Stuck> = r.typing.with { _ =>
+        provide { Terminal.Rex(r, link.block_id) } {
+            try {
+                check_input()?
+                let _ = r.type_call(["send", "--submit", "-s", link.block_id.clone(), "-b", link.block_id.clone()], message)?
+                .None
+            } catch { s => .Some(s) }
+        }
+    }
+    if stuck is .Some(s) { fail s }
+}
+
+// Focus
+
+priv const CLOSED: str = "This session is closed, so there is no pane to go to."
+
+/// Whether Rex says that a session or a pane does not exist anymore. The village can know that up to two seconds later.
+priv fn is_closed(message: str) -> bool { message.contains("_not_found") || message.contains(" not found") }
+
+@derive(std.Json)
+priv struct FocusTarget { session_id: str, block_id: str }
+
+/// Shows a pane: selects its session in the Rex app, focuses it, and brings Rex to the front.
+pub fn Rex.focus(r: Rex, block_id: str) -> Focus needs { std.sys.Process, std.sys.Clock } {
+    for pane in r.panes().panes {
+        if pane.block_id == block_id { return r.focus_pane(pane) }
+    }
+    .Failed { error: CLOSED }
+}
+
+priv fn Rex.focus_pane(r: Rex, pane: Pane) -> Focus needs { std.sys.Process } {
+    let label = pane.session_label.clone() ?? ""
+    let hint: Option<str> = .None
+    let switched: bool = r.select_session(pane) catch {
+        RexFailure { message } => {
+            if is_closed(message) { return .Failed { error: CLOSED } }
+            hint = .Some(if std.text.ascii_lower_str(message).contains("remote control") {
+                "Turn on Remote Control in the Rex settings (General) so the village can open the session \"$label\"."
+            } else {
+                "Open the Rex session \"$label\" to see the pane."
+            })
+            false
+        }
+    }
+    let target = std.json.encode(FocusTarget { session_id: pane.session_id.clone(), block_id: pane.block_id.clone() })
+    try { let _ = r.call(["api", "call", "session.focus_block", target], 5, "")? } catch {
+        RexFailure { message } => return .Failed { error: if is_closed(message) { CLOSED } else { message } }
+    }
+    // The pane has the focus now, also when its window stays behind.
+    r.show_app() ?? ()
+    .Done { switched, hint }
+}
+
+priv fn Rex.show_app(r: Rex) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = std.sys.Process.run_status(std.sys.Command { args: ["-b", REX_APP_ID], timeout_ns: 5_000_000_000, ..std.sys.command(r.opener) })?
+}
+
+/// Whether a connected Rex app now shows the session of `pane`.
+priv fn Rex.select_session(r: Rex, pane: Pane) -> bool needs { std.sys.Process } fails { RexFailure } {
+    let answer = r.call(["api", "call", "client.list"], 5, "")?
+    let v: std.json.Value = std.json.Value.parse(answer) catch { std.json.Bad { .. } => fail RexFailure { message: "Rex gave no client list." } }
+    for client in items_at(v, "clients") {
+        let .Some(info) = client.get_view("info") else { continue }
+        let id = text_at(client, "client_id")
+        if id.is_empty() || text_at(info, "kind") != "app" || text_at(client, "connection_state") != "connected" { continue }
+        let _ = r.call(["-C", id, "do", "session.select", "session_id=${pane.session_id}", "window_id=${pane.window_id}"], 5, "")?
+        return true
+    }
+    false
+}

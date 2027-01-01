@@ -1,0 +1,248 @@
+/// The transcripts of omp: how to find the one of a running process, and the subagents next to it.
+///
+/// A main session is `<time>_<session id>.jsonl`. The folder with the same name holds one
+/// `<agent name>.jsonl` for each subagent, and a subagent has such a folder for its own subagents.
+namespace fleet
+
+priv const LINK_MS: i64 = 5000
+priv const LSOF_TIMEOUT_NS: u64 = 3_000_000_000
+/// The brief of an agent is near the start, after a line with its whole system prompt.
+priv const BRIEF_BYTES: u64 = 1_048_576
+priv const MAX_NESTING: u64 = 4
+
+// Links
+
+/// The transcript that each omp process has open, as `lsof` shows it.
+pub struct OmpLinks { lsof: str, asked_at: i64, asked: Vec<i64>, files: std.Map<i64, str> }
+
+pub fn OmpLinks.new(lsof: str) -> OmpLinks { OmpLinks { lsof: lsof.clone(), asked_at: 0, asked: [], files: Map.new() } }
+
+/// Looks up the processes again when one is new, or after some seconds, because omp can switch to another session.
+pub fn OmpLinks.refresh(mut l: OmpLinks, pids: Vec<i64>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if pids.is_empty() { return }
+    let now = monotonic_ms()
+    if now - l.asked_at < LINK_MS && (pids.all { pid => l.asked.contains(pid) }) { return }
+    l.asked_at = now
+    l.asked = pids.clone()
+    let list: Vec<str> = []
+    for pid in pids { list.push("$pid") }
+    let cmd = std.sys.Command { args: ["-w", "-n", "-P", "-a", "-p", std.text.join(list, ","), "-Fn"], timeout_ns: LSOF_TIMEOUT_NS, ..std.sys.command(l.lsof) }
+    // Its exit status also tells about processes that are gone, so only the output counts.
+    let output: std.sys.Output = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return }
+    l.files = open_sessions(output.stdout)
+}
+
+/// Reads the `p<pid>` and `n<path>` lines of `lsof -F`.
+priv fn open_sessions(output: str) -> std.Map<i64, str> needs { std.sys.Fs } {
+    let files: std.Map<i64, str> = Map.new()
+    let pid: i64 = 0
+    for line in std.text.lines(output) {
+        if line.starts_with("p") { pid = std.num.parse_i64(line[1..]) ?? 0 }
+        if !line.starts_with("n/") { continue }
+        let file: str = line[1..].clone()
+        if session_id_of(file).is_none() { continue }
+        // A process that switched sessions can have both files open for a moment.
+        if files.lookup(pid) is .Some(other) && modified_at(other) >= modified_at(file) { continue }
+        files.insert(pid, move file)
+    }
+    files
+}
+
+priv fn modified_at(file: str) -> i64 needs { std.sys.Fs } {
+    if stat_of(file) is .Some(stat) { stat.modified.ns } else { 0 }
+}
+
+/// The session ID in the name of a main transcript. Subagents have a name without an ID.
+priv fn session_id_of(file: str) -> Option<str> {
+    let name = base_name(file)
+    if !name.ends_with(".jsonl") || name.len() < 43 { return .None }
+    let start = name.len() - 42
+    if name.byte(start - 1) != '_' { return .None }
+    for i in start..start + 36 {
+        let dash = i - start is 8 | 13 | 18 | 23
+        if dash != (name.byte(i) == '-') || (!dash && !std.text.is_ascii_hexdigit(name.byte(i))) { return .None }
+    }
+    .Some(name[start..start + 36].clone())
+}
+
+pub fn OmpLinks.session(l: OmpLinks, pid: i64) -> Option<Session> {
+    let file = l.files.lookup(pid)?
+    let id = session_id_of(file)?
+    .Some(Session { harness: .Omp, pid, id, name: "", cwd: "", status: "", file, started_at: .None, updated_at: .None })
+}
+
+// Records
+
+priv fn omp_record(v: std.json.Value) -> Record {
+    let r = stamped(v)
+    match text_at(v, "type") {
+        "session" => { r.cwd = text_at(v, "cwd") }
+        "model_change" => { r.model = text_at(v, "model") }
+        "thinking_level_change" => { r.effort = text_at(v, "thinkingLevel") }
+        "custom" => { if text_at(v, "customType") == "session_exit" { r.said = Said.Exit } }
+        "message" => {
+            let .Some(message) = v.get_view("message") else { return r }
+            let parts = items_at(message, "content")
+            match text_at(message, "role") {
+                "toolResult" => { r.said = Said.User { starts_turn: false, results: [text_at(message, "toolCallId")] } }
+                "user" => { r.said = Said.User { starts_turn: is_prompt(user_text(message, parts)), results: [] } }
+                "assistant" => {
+                    let calls: Vec<Call> = []
+                    for part in parts {
+                        if text_at(part, "type") == "toolCall" { calls.push(omp_call(part)) }
+                    }
+                    let stop = text_at(message, "stopReason")
+                    r.model = text_at(message, "model")
+                    r.api_error = stop is "error" | "aborted"
+                    r.said = Said.Assistant { calls, text: text_of(parts), ends_turn: stop == "stop", is_latest: true }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    r
+}
+
+/// A tool call of omp, with the tool names of Claude Code.
+priv fn omp_call(part: std.json.Value) -> Call {
+    let id = text_at(part, "id")
+    let name = text_at(part, "name")
+    let .Some(v) = part.get_view("arguments") else { return Call { id, tool: omp_tool(name, ""), input: Input {} } }
+    let path = text_at(v, "path")
+    let input = Input {
+        command: text_at(v, "command")
+        pattern: text_or(v, "pattern", path)
+        query: text_at(v, "query")
+        url: path.clone()
+        intent: text_or(v, "i", text_or(part, "intent", text_at(v, "title")))
+        file: path.clone()
+    }
+    let ask: Option<model.Ask> = if name == "ask" { form_ask(id, text_at(v, "html")) } else { .None }
+    Call { id, tool: omp_tool(name, path), input, ask }
+}
+
+priv fn omp_tool(name: str, path: str) -> str {
+    match name {
+        "read" => if path.starts_with("http://") || path.starts_with("https://") { "WebFetch" } else { "Read" }
+        "write" => if path.starts_with("agent://") { "SendMessage" } else { "Write" }
+        "edit" | "ast_edit" => "Edit"
+        "bash" => "Bash"
+        "grep" | "find" | "ast_grep" => "Grep"
+        "glob" => "Glob"
+        "lsp" => "LSP"
+        "web_search" => "WebSearch"
+        "task" => "Agent"
+        "wait" => "Wait"
+        "todo" => "Todo"
+        "ask" => "Ask"
+        "debug" => "Debug"
+        "eval" => "Eval"
+        "github" => "GitHub"
+        "gitlab" => "GitLab"
+        _ => name.clone()
+    }
+}
+
+// Subagents
+
+/// Why an agent was started. This does not change after its first lines.
+priv struct OmpBrief { id: str, agent_type: str, description: str }
+
+/// Adds the subagents of a main session to `out`.
+pub fn Scanner.omp_agents(mut s: Scanner, session: Session, now: i64, mut out: Vec<Entry>) needs { std.sys.Fs } {
+    if session.file.is_empty() { return }
+    s.omp_folder(session.file[0..session.file.len() - 6].clone(), session.id, .None, 0, now, mut out)
+}
+
+priv fn Scanner.omp_folder(mut s: Scanner, dir: str, session: str, parent: Option<str>, depth: u64, now: i64, mut out: Vec<Entry>)
+    needs { std.sys.Fs }
+{
+    for file in list_dir(dir) {
+        if file.name == "changes.jsonl" || !file.name.ends_with(".jsonl") { continue }
+        let path = std.path.join(dir, file.name)
+        let .Some(id) = s.omp_brief(path) else { continue }
+        if s.omp_agent(path, session, parent, now) is .Some(entry) { out.push(move entry) }
+        if depth < MAX_NESTING {
+            s.omp_folder(path[0..path.len() - 6].clone(), session, .Some(id), depth + 1, now, mut out)
+        }
+    }
+}
+
+/// Reads the brief of an agent once. Returns the agent ID, or nothing when the file is not a transcript.
+priv fn Scanner.omp_brief(mut s: Scanner, file: str) -> Option<str> needs { std.sys.Fs } {
+    if s.briefs.get_view(file) is .Some(brief) { return .Some(brief.id.clone()) }
+    let brief = OmpBrief { id: "", agent_type: "task", description: clean_name(file) }
+    let bytes: std.bytes.Bytes = try {
+        let fd = std.sys.Fs.open(file, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        read_slice(fd, 0, BRIEF_BYTES)?
+    } catch { std.sys.IoError { .. } => return .None }
+    let text = bytes.view_of()
+    let at: u64 = 0
+    while at < text.len() {
+        let end = line_end(text, at)
+        let line = parse_line(text[at..end])
+        at = end + 1
+        let .Some(v) = line else { continue }
+        match text_at(v, "type") {
+            "session" => { brief.id = text_at(v, "id") }
+            "session_init" => {
+                if brief.id.is_empty() { return .None }
+                brief.agent_type = text_or(v, "agent", "task")
+                let task = first_sentence(text_at(v, "task"))
+                if !task.is_empty() { brief.description = clip("${brief.description}: $task", 90) }
+                let id = brief.id.clone()
+                s.briefs.insert(file.clone(), move brief)
+                return .Some(id)
+            }
+            _ => {}
+        }
+    }
+    some_text(brief.id)
+}
+
+priv fn clean_name(file: str) -> str {
+    let name = base_name(file)
+    std.text.replace(name[0..name.len() - 6].clone(), "_", " ")
+}
+
+/// The first line of a task that says something, without Markdown signs.
+priv fn first_sentence(task: str) -> str {
+    for line in std.text.lines(task) {
+        let text = std.text.replace(line, "`", "").trim()
+        if text.is_empty() || text.starts_with("#") || text == "Complete assignment thoroughly:" { continue }
+        return text
+    }
+    ""
+}
+
+priv fn Scanner.omp_agent(mut s: Scanner, file: str, session: str, parent: Option<str>, now: i64) -> Option<Entry> needs { std.sys.Fs } {
+    let stat = stat_of(file)?
+    let updated_at = stat.modified.ns / 1_000_000
+    if now - updated_at > ABANDONED_MS { return .None }
+    let info = s.transcripts.read_at(file, stat, .Omp)?
+    let brief = s.briefs.get_view(file)?
+    let finished = info.ended_at.is_some()
+    let status: model.Status = if finished {
+        finished_status(info.failed, info.handback)
+    } else {
+        running_status(now - updated_at, info.open_tools)
+    }
+    if finished && status != model.Status.Asking && now - (info.ended_at ?? now) > KEEP_FINISHED_MS { return .None }
+    .Some(Entry {
+        session: session.clone()
+        cwd: info.cwd.clone()
+        member: model.Member {
+            id: brief.id.clone()
+            agent_type: brief.agent_type.clone()
+            description: brief.description.clone()
+            handback: some_text(clip(info.handback, 600))
+            started_at: info.started_at
+            updated_at: .Some(updated_at)
+            finished_at: info.ended_at
+            spawned_by: parent.clone()
+            ..member_of(.Omp, .Agent, status, info)
+        }
+    })
+}

@@ -1,0 +1,323 @@
+/// The village in motion, and how it is painted.
+namespace pixel
+
+/// A thing that stands between the crates.
+priv struct Thing { foot: i32, x: i32, y: i32, art: Picture }
+
+pub struct Village {
+    priv land: Land,
+    priv things: Vec<Thing>,
+    priv mill: Mill,
+    priv shore: Vec<(i32, i32)>,
+    priv art: Vec<CrateArt> = [],
+    priv crown: Picture,
+    priv statue: Picture,
+    priv crew: Crew = Crew {},
+}
+
+priv const LAMPS: [(i32, i32); 4] = [(220, 122), (340, 122), (220, 206), (340, 206)]
+/// The statue on the fountain.
+priv const STATUE: (i32, i32) = (272, 142)
+
+pub fn Village.new() -> Village {
+    let things: Vec<Thing> = [Thing { foot: 134, x: 232, y: 112, art: notice_board() }, Thing { foot: 181, x: 260, y: 150, art: fountain() }]
+    for (x, y) in LAMPS { things.push(Thing { foot: y + 10, x: x - 4, y: y - 12, art: lamp() }) }
+    Village { land: Land.new(), things: move things, mill: Mill.new(), shore: shore_line(), crown: crown(), statue: in_stone(CrateArt.new(model.PLAIN).look(.Work)) }
+}
+
+pub fn Village.clear(mut v: Village) { v.crew.clear() }
+
+/// Brings the crates in line with the agents. With `at_once` they stand at their places without a walk.
+pub fn Village.sync(mut v: Village, move actors: Vec<Actor>, at_once: bool) {
+    let dressed: Vec<(Actor, u64)> = []
+    for a in move actors {
+        let art = v.art_of(a.livery)
+        dressed.push((move a, art))
+    }
+    v.crew.sync(v.land.ground, move dressed, at_once)
+}
+
+priv fn Village.art_of(mut v: Village, livery: model.Livery) -> u64 {
+    if (v.art.find_index { a => a.livery == livery }) is .Some(i) { return i }
+    v.art.push(CrateArt.new(livery))
+    v.art.len() - 1
+}
+
+/// Whether a finished agent is back in the crate of its parent.
+pub fn Village.is_absorbed(v: Village, id: str) -> bool { v.crew.absorbed.contains(id) }
+
+/// True once after a finished crate left the village.
+pub fn Village.take_changed(mut v: Village) -> bool { std.mem.replace(mut v.crew.changed, false) }
+
+pub fn Village.update(mut v: Village, delta: f64) {
+    v.crew.update(v.land.ground, delta)
+    v.mill.update(v.crew.is_busy(.Mill), delta)
+}
+
+pub fn Village.position_of(v: Village, id: str) -> Option<Point> {
+    let i = v.crew.find(id)?
+    .Some(v.crew.crates[i].at)
+}
+
+/// The point above the crate for its nameplate, when the crate shows.
+pub fn Village.name_point(v: Village, id: str) -> Option<Point> {
+    let i = v.crew.find(id)?
+    let k = v.crew.crates[i]
+    if !k.shows() || k.jump.is_some() { return .None }
+    .Some(pt(k.at.x, k.at.y - 43.0))
+}
+
+/// The IDs of the visible crates that wait for the user.
+pub fn Village.asking(v: Village) -> Vec<str> {
+    [k.actor.member.id.clone() for k in v.crew.crates if k.shows() && k.leaves.is_none() && k.actor.member.status == model.Status.Asking]
+}
+
+/// The crate at a point of the village. The one in front wins.
+pub fn Village.pick(v: Village, at: Point) -> Option<str> {
+    let best: Option<u64> = .None
+    let front = -10000.0
+    for i in 0..v.crew.crates.len() {
+        let k = v.crew.crates[i]
+        if !k.shows() || k.leaves.is_some() || k.at.y < front { continue }
+        if std.f64.abs(k.at.x - at.x) > 9.0 || at.y > k.at.y + 3.0 || at.y < k.at.y - 22.0 { continue }
+        best = .Some(i)
+        front = k.at.y
+    }
+    .Some(v.crew.crates[best?].actor.member.id.clone())
+}
+
+/// The name of a place on its sign, and the middle of the bottom edge of that sign.
+pub struct Sign { pub place: model.Place, pub name: str, pub at: Point }
+
+pub fn signs() -> Vec<Sign> {
+    [
+        Sign { place: .Library, name: "Explore", at: pt(168.0, 37.0) }
+        Sign { place: .Workshop, name: "Make", at: pt(264.0, 34.0) }
+        Sign { place: .Greenhouse, name: "Check", at: pt(350.0, 33.0) }
+        Sign { place: .Post, name: "Deliver", at: pt(436.0, 95.0) }
+        Sign { place: .Mill, name: "Run", at: pt(384.0, 189.0) }
+        Sign { place: .Inn, name: "Rest", at: pt(168.0, 183.0) }
+        Sign { place: .Board, name: "Needs you", at: pt(246.0, 111.0) }
+    ]
+}
+
+/// Paints the village into `p`. `left` and `top` are the point of the village in its corner.
+pub fn Village.paint(v: Village, mut p: Picture, left: i32, top: i32, hour: f64, selected: Option<str>) {
+    p.ox = -left
+    p.oy = -top
+    let t = v.crew.now
+    let beat = (t * 2.0).to_i64() % 2 == 1
+    v.copy_land(mut p, left, top)
+    v.mill.paint_water(mut p, v.shore, t)
+    for f in v.land.flowers {
+        p.rect(f.x + 1, f.y + 3, 1, 2, 0x4ea34f)
+        p.rect(f.x + 1, f.y, 1, 3, f.rgb)
+        p.rect(f.x + (if beat { 0 } else { 1 }), f.y + 1, 3, 1, f.rgb)
+        p.dot(f.x + 1, f.y + 1, 0xe0862f)
+    }
+    v.paint_standing(mut p, t, beat, selected)
+    for s in v.crew.straws { p.rect(round(s.x), round(s.y), 2, 1, s.rgb) }
+    for (x, y, k) in [(186i32, 38i32, 0i32), (282, 35, 1), (186, 184, 2)] {
+        for n in 0..3i32 {
+            let part = (t * 0.35 + n.to_f64() / 3.0 + k.to_f64() * 0.2) % 1.0
+            let size = 2 + (part * 3.0).to_i32()
+            p.mix(x + round(std.f64.sin(part * 5.0 + n.to_f64()) * 2.0), y - round(part * 18.0), size, size, 0xffffff, if part < 0.7 { 216 } else { 102 })
+        }
+    }
+    paint_light(mut p, hour)
+}
+
+priv fn Village.copy_land(v: Village, mut p: Picture, left: i32, top: i32) {
+    let land = v.land.picture
+    for y in 0..p.h {
+        let row = std.num.clamp<i32>(y + top + LAND_Y, 0, LAND_H - 1) * LAND_W
+        for x in 0..p.w {
+            p.px[(y * p.w + x).to_u64()] = land.px[(row + std.num.clamp<i32>(x + left + LAND_X, 0, LAND_W - 1)).to_u64()]
+        }
+    }
+}
+
+priv enum Item { Thing { index: u64 }, Crate { index: u64 }, Wheel, Statue }
+
+/// Paints the crates and the things between them, from back to front.
+priv fn Village.paint_standing(v: Village, mut p: Picture, t: f64, beat: bool, selected: Option<str>) {
+    let items: Vec<(i32, Item)> = [(238, .Wheel), (182, .Statue)]
+    for i in 0..v.things.len() { items.push((v.things[i].foot, .Thing { index: i })) }
+    for i in 0..v.crew.crates.len() {
+        let k = v.crew.crates[i]
+        if k.shows() { items.push((round(k.at.y) + (if k.jump.is_some() { 30 } else { 0 }), .Crate { index: i })) }
+    }
+    items.sort_by_key { i => i.0 }
+    for (_, item) in items {
+        match item {
+            .Thing { index } => p.draw(v.things[index].art, v.things[index].x, v.things[index].y)
+            .Wheel => v.mill.paint_wheel(mut p)
+            .Statue => {
+                p.draw(v.statue, STATUE.0, STATUE.1 - (if beat { 1 } else { 0 }))
+                for n in 0..6i32 {
+                    let part = (t * 1.4 + n.to_f64() / 6.0) % 1.0
+                    let side = if n % 2 == 0 { -1.0 } else { 1.0 }
+                    p.rect(279 + round(side * (6.0 + part * 8.0)), 158 + round(part * part * 10.0), 1, 2, 0xb6dcfa)
+                }
+            }
+            .Crate { index } => {
+                let k = v.crew.crates[index]
+                v.paint_crate(mut p, k, t, if selected is .Some(id) { id == k.actor.member.id } else { false })
+            }
+        }
+    }
+}
+
+priv fn Village.paint_crate(v: Village, mut p: Picture, k: Crate, t: f64, selected: bool) {
+    // A crate that leaves blinks.
+    if k.leaves.is_some() && (t * 12.0).to_i64() % 2 == 0 { return }
+    let art = v.art[k.art]
+    let seed = hash(k.actor.member.id.len().to_i32(), k.art.to_i32(), k.number) * 7.0
+    let clock = t + seed
+    if k.jump is .Some(j) {
+        if j.part >= 0.0 {
+            paint_jump(mut p, art, j)
+            return
+        }
+    }
+    let (x, y) = (round(k.at.x), round(k.at.y))
+    let status = k.actor.member.status
+    let walking = k.is_walking()
+    let (look, lift, bob): (Look, i32, i32) = if k.lid(t) is .Some(open) {
+        (open, 0, 0)
+    } else if walking {
+        let look: Look = match k.side {
+            .Up => .Up
+            .Down => .Work
+            .Left => .Left
+            .Right => .Right
+        }
+        (look, if k.moving && std.f64.abs(std.f64.sin(clock * 11.0)) > 0.5 { 2 } else { 0 }, 0)
+    } else if status == model.Status.Running {
+        (if clock % 3.4 < 0.15 { .Blink } else { .Work }, 0, if (clock * 3.0).to_i64() % 2 == 1 { 1 } else { 0 })
+    } else {
+        (look_of(status), 0, 0)
+    }
+    shadow(mut p, x, y)
+    let picture = art.look(look)
+    let h = picture.h - (if t - k.landed < 0.15 { 3 } else { bob })
+    let top = y - h - lift
+    p.draw_rows(picture, x - 8, top, h)
+    if k.is_mayor() { p.draw(v.crown, x - 4, top - 3) }
+    if k.actor.flag is .Some(rgb) { flag(mut p, x + 7, top, rgb, (clock * 3.0).to_i64() % 2 == 1) }
+    if selected {
+        pointer(mut p, x, top - (if k.is_mayor() { 6 } else { 2 }) - (if (t * 3.0).to_i64() % 2 == 0 { 1 } else { 0 }))
+    } else if !walking {
+        emote(mut p, status, x, top - 15 - (if (t * 2.0 + seed).to_i64() % 2 == 0 { 1 } else { 0 }))
+    }
+}
+
+/// A crate in the air. The part that is still in its parent, or already in it, is behind the front of the parent.
+priv fn paint_jump(mut p: Picture, art: CrateArt, j: Jump) {
+    let inside = if j.home { j.to } else { j.from }
+    // It goes straight up out of the parent, and straight down into it.
+    let way = std.num.clamp<f64>(if j.home { j.part / 0.8 } else { (j.part - 0.2) / 0.8 }, 0.0, 1.0)
+    let (x, y) = (round(j.from.x + (j.to.x - j.from.x) * way), j.from.y + (j.to.y - j.from.y) * way)
+    let top = round(y - std.f64.sin(j.part * std.f64.PI) * JUMP_HEIGHT) - 15
+    let rim = round(inside.y - DEPTH) - 11
+    let near = if j.home { j.part > 0.5 } else { j.part < 0.5 }
+    let clipped = near && x - round(inside.x) < 8 && round(inside.x) - x < 8
+    if !clipped { shadow(mut p, x, round(y)) }
+    p.draw_rows(art.turns[(j.part * 8.0).to_u64() % 4], x - 8, top, if clipped { std.num.clamp<i32>(rim - top, 0, 16) } else { 16 })
+}
+
+priv fn shadow(mut p: Picture, x: i32, y: i32) {
+    p.mix(x - 7, y - 2, 14, 3, model.INK, 72)
+    p.mix(x - 5, y + 1, 10, 1, model.INK, 72)
+}
+
+priv fn flag(mut p: Picture, x: i32, top: i32, rgb: u32, wave: bool) {
+    p.rect(x, top - 7, 1, 9, model.INK)
+    p.rect(x, top - 8, 8, 6, model.INK)
+    p.rect(x + 1, top - 7, 6, 4, rgb)
+    if wave { p.rect(x + 7, top - 8, 1, 1, rgb) }
+}
+
+/// The arrow above the selected crate. Its tip is at `x`, `y`.
+priv fn pointer(mut p: Picture, x: i32, y: i32) {
+    for i in 0..6i32 { p.rect(x - i - 1, y - i - 1, i * 2 + 2, 1, model.INK) }
+    p.rect(x - 7, y - 8, 14, 2, model.INK)
+    for i in 1..5i32 { p.rect(x - i, y - i - 2, i * 2, 1, model.STRAW) }
+    p.rect(x - 5, y - 7, 10, 1, model.STRAW)
+}
+
+priv const QUESTION: [str; 5] = ["..k..", "..k..", "..k..", ".....", "..k.."]
+priv const SLEEP: [str; 5] = ["kkkk.", "..k..", ".k...", "kkkk.", "....."]
+priv const CROSS: [str; 5] = ["k...k", ".k.k.", "..k..", ".k.k.", "k...k"]
+priv const HEART: [str; 5] = [".r.r.", "rrrrr", "rrrrr", ".rrr.", "..r.."]
+
+/// The small speech bubble that tells how the agent is.
+priv fn emote(mut p: Picture, s: model.Status, x: i32, y: i32) {
+    let (rows, rgb): ([str; 5], u32) = match s {
+        .Running => return
+        .Asking => (QUESTION, model.STRAW)
+        .Pending => (SLEEP, 0xffffff)
+        .Succeeded => (HEART, 0xffffff)
+        .Failed => (CROSS, 0xffffff)
+    }
+    p.rect(x + 1, y, 11, 9, model.INK)
+    p.rect(x + 2, y - 1, 9, 11, model.INK)
+    p.rect(x + 3, y + 10, 2, 2, model.INK)
+    p.rect(x + 2, y, 9, 9, rgb)
+    p.draw(from_rows(rows, model.PLAIN), x + 4, y + 2)
+}
+
+/// The color of the daylight at some hours, as red, green and blue.
+priv const DAYLIGHT: [(f64, [f64; 3]); 8] = [
+    (0.0, [0.42, 0.48, 0.80]), (5.5, [0.42, 0.48, 0.80]), (7.0, [1.0, 0.82, 0.78]), (8.5, [1.0, 1.0, 1.0])
+    (17.0, [1.0, 1.0, 1.0]), (19.0, [1.0, 0.76, 0.62]), (21.0, [0.42, 0.48, 0.80]), (24.0, [0.42, 0.48, 0.80]),
+]
+
+fn daylight(hour: f64) -> [f64; 3] {
+    for i in 1..DAYLIGHT.len() {
+        let (to, b) = DAYLIGHT[i]
+        if hour > to { continue }
+        let (from, a) = DAYLIGHT[i - 1]
+        let part = std.num.clamp<f64>((hour - from) / (to - from), 0.0, 1.0)
+        return [a[0] + (b[0] - a[0]) * part, a[1] + (b[1] - a[1]) * part, a[2] + (b[2] - a[2]) * part]
+    }
+    DAYLIGHT[0].1
+}
+
+/// Gives all pixels of a picture the light of this hour. Clear pixels stay clear.
+fn Picture.tint(mut p: Picture, hour: f64) {
+    let light = daylight(hour)
+    let (r, g, b) = ((light[0] * 256.0).to_u32(), (light[1] * 256.0).to_u32(), (light[2] * 256.0).to_u32())
+    if r + g + b < 768 {
+        for px in mut p.px {
+            if px == 0 { continue }
+            px = 0xff000000 | (((px & 255) * r) >> 8) | (((((px >> 8) & 255) * g) >> 8) << 8) | (((((px >> 16) & 255) * b) >> 8) << 16)
+        }
+    }
+}
+
+/// Lights the two windows of a house at `hx`, `hy`.
+fn Picture.light_windows(mut p: Picture, hx: i32, hy: i32) {
+    for (x, y) in windows() {
+        p.rect(hx + x, hy + y, 3, 7, 0xffe48a)
+        p.rect(hx + x + 5, hy + y, 3, 7, 0xffe48a)
+    }
+}
+
+priv fn paint_light(mut p: Picture, hour: f64) {
+    p.tint(hour)
+    if hour > 6.5 && hour < 18.5 { return }
+    for (x, y) in LAMPS {
+        for (r, part) in [(22i32, 24u32), (15, 34), (8, 48)] {
+            for d in -r..r + 1 {
+                let w = round(std.f64.sqrt((r * r - d * d).to_f64()))
+                p.glow(x - w, y - 6 + d, w * 2, 1, 0xffbe50, part)
+            }
+        }
+        p.rect(x - 2, y - 10, 5, 5, 0xfff3c0)
+    }
+    for place in lit_houses() {
+        let (hx, hy) = house_at(place)
+        p.light_windows(hx, hy)
+    }
+}

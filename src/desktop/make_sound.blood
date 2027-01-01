@@ -1,0 +1,123 @@
+/// Makes the notification sound, a robotic "woah-woah", with no outside audio:
+/// `blood run desktop.make_sound.main` writes `build/sounds/woah.aiff`.
+namespace desktop.make_sound
+
+priv const RATE: f64 = 44100.0
+priv const PEAK: f64 = 0.25
+/// Few levels, for the robotic grain.
+priv const LEVELS: f64 = 48.0
+priv const HARMONICS: u64 = 40
+
+@derive(Copy)
+struct Syllable { start: f64, length: f64, pitch: [f64; 3] }
+
+priv const SYLLABLES: [Syllable; 2] = [
+    Syllable { start: 0.0, length: 0.42, pitch: [150.0, 245.0, 185.0] },
+    Syllable { start: 0.5, length: 0.46, pitch: [140.0, 215.0, 132.0] },
+]
+
+/// A resonance of the mouth.
+@derive(Copy)
+struct Formant { center: f64, width: f64, level: f64 }
+
+priv const OO: [Formant; 3] = [Formant { center: 320.0, width: 90.0, level: 1.0 }, Formant { center: 800.0, width: 120.0, level: 0.45 }, Formant { center: 2400.0, width: 200.0, level: 0.08 }]
+priv const AH: [Formant; 3] = [Formant { center: 760.0, width: 110.0, level: 1.0 }, Formant { center: 1180.0, width: 130.0, level: 0.7 }, Formant { center: 2500.0, width: 220.0, level: 0.15 }]
+priv const OH: [Formant; 3] = [Formant { center: 500.0, width: 100.0, level: 1.0 }, Formant { center: 880.0, width: 120.0, level: 0.5 }, Formant { center: 2450.0, width: 210.0, level: 0.08 }]
+
+priv fn lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+priv fn smooth(t: f64) -> f64 { t * t * (3.0 - 2.0 * t) }
+
+priv fn pitch_at(points: [f64; 3], t: f64) -> f64 {
+    let scaled = t * 2.0
+    let i: u64 = if scaled < 1.0 { 0 } else { 1 }
+    lerp(points[i], points[i + 1], smooth(scaled - i.to_f64()))
+}
+
+/// The mouth goes from "oo" over "ah" to "oh".
+priv fn mouth_at(t: f64) -> [Formant; 3] {
+    let early = t < 0.45
+    let k = if early { smooth(t / 0.45) } else { smooth((t - 0.45) / 0.55) }
+    let out = if early { OO } else { AH }
+    let to = if early { AH } else { OH }
+    for i in 0..3 {
+        out[i] = Formant { center: lerp(out[i].center, to[i].center, k), width: lerp(out[i].width, to[i].width, k), level: lerp(out[i].level, to[i].level, k) }
+    }
+    out
+}
+
+priv fn gain(frequency: f64, mouth: [Formant; 3]) -> f64 {
+    let total = 0.0
+    for f in mouth {
+        let off = (frequency - f.center) / f.width
+        total += f.level * std.f64.exp(-(off * off))
+    }
+    total
+}
+
+priv fn envelope(t: f64, length: f64) -> f64 {
+    std.num.max<f64>(0.0, std.num.min<f64>(1.0, std.num.min<f64>(t / 0.06, (length - t) / 0.09)))
+}
+
+/// Rounds halves up, like JavaScript.
+priv fn round(x: f64) -> f64 { std.f64.floor(x + 0.5) }
+
+/// The sound as 16-bit samples.
+pub fn woah() -> Vec<i16> {
+    let last = SYLLABLES[1]
+    let samples = Vec.filled<f32>(std.f64.ceil((last.start + last.length + 0.05) * RATE).to_u64(), 0.0)
+    for s in SYLLABLES {
+        let phases: [f64; 40] = [0.0; 40]
+        let first = std.f64.floor(s.start * RATE).to_u64()
+        for n in 0..std.f64.floor(s.length * RATE).to_u64() {
+            let time = n.to_f64() / RATE
+            let t = time / s.length
+            let f0 = pitch_at(s.pitch, t)
+            let mouth = mouth_at(t)
+            let value = 0.0
+            for k in 1..HARMONICS {
+                let frequency = k.to_f64() * f0
+                if frequency >= 5000.0 { break }
+                phases[k] += 2.0 * std.f64.PI * f0 * k.to_f64() / RATE
+                value += gain(frequency, mouth) * std.f64.sin(phases[k])
+            }
+            let wave = std.f64.sin(2.0 * std.f64.PI * 62.0 * time)
+            let buzz = if wave > 0.0 { 1.0 } else if wave < 0.0 { 0.64 } else { 0.82 }
+            samples[first + n] = (samples[first + n].to_f64() + value * buzz * envelope(time, s.length)).to_f32()
+        }
+    }
+    let peak = 0.0
+    for x in samples { peak = std.num.max<f64>(peak, std.f64.abs(x.to_f64())) }
+    samples.map { x =>
+        let normal = x.to_f64() / peak * PEAK
+        let crushed = round(normal * LEVELS) / LEVELS
+        round(std.num.clamp<f64>(crushed * 0.35 + normal * 0.65, -1.0, 1.0) * 32767.0).to_i16()
+    }
+}
+
+/// An AIFF file with one channel of 16 bits at 44.1 kHz.
+pub fn aiff(samples: Vec<i16>) -> std.bytes.Bytes {
+    let size = samples.len() * 2
+    let out = std.bytes.Bytes.with_capacity(size + 54)
+    out.push_str("FORM")
+    out.push_u32_be((size + 46).to_u32())
+    out.push_str("AIFFCOMM")
+    out.push_u32_be(18)
+    out.push_u16_be(1)
+    out.push_u32_be(samples.len().to_u32())
+    out.push_u16_be(16)
+    // 44100 as an 80-bit float.
+    out.push_u16_be(0x400e)
+    out.push_u64_be(0xac44_0000_0000_0000)
+    out.push_str("SSND")
+    out.push_u32_be((size + 8).to_u32())
+    out.push_u64_be(0)
+    for x in samples { out.push_u16_be(x.to_u16()) }
+    out
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let samples = woah()
+    std.sys.Fs.make_dir_all("build/sounds")?
+    std.sys.Fs.write("build/sounds/woah.aiff", std.bytes.Bytes.into_vec(move aiff(samples)))?
+    desktop.say("Wrote build/sounds/woah.aiff (${samples.len()} samples)")
+}

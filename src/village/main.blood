@@ -1,0 +1,150 @@
+/// The village server.
+namespace village
+
+priv const DEFAULT_PORT: u16 = 4777
+priv const POLL_MS: i64 = 1000
+priv const WORKERS: u64 = 4
+
+@derive(cli.Command)
+priv struct Args {
+    @cli.Command(last_wins: true, value_name: "N", help: "the port (default: $$PORT, else 4777)") port: Option<u16>,
+    @cli.Command(help: "use a free port when the port is busy") any_port: bool,
+    @cli.Command(help: "show a demo fleet instead of your agents") demo: bool,
+    @cli.Command(last_wins: true, value_name: "DIR", help: "the folder with the page") public: Option<str>,
+    @cli.Command(last_wins: true, value_name: "PID", help: "stop when this process is gone") parent: Option<u32>,
+}
+
+priv struct Stop { message: str }
+
+/// The folder with the page: next to the program, in the app bundle, or in the current folder.
+priv fn find_public(given: Option<str>) -> str needs { std.sys.Fs, std.sys.Process } {
+    let places: Vec<str> = []
+    if given is .Some(dir) { places.push(dir.clone()) } else {
+        let program = std.sys.Process.self_path() ?? ""
+        let folder = std.path.parent(std.sys.Fs.resolve(program) ?? program) ?? "."
+        places.push(std.path.join(folder, "public"))
+        places.push(std.path.join(folder, "../Resources/public"))
+    }
+    for place in places {
+        if std.sys.Fs.exists(place) ?? false { return std.sys.Fs.resolve(place) ?? place.clone() }
+    }
+    std.sys.Fs.resolve(given ?? "public") ?? "public"
+}
+
+priv fn port_of(args: Args) -> u16 needs { std.sys.Env } fails { Stop } {
+    if args.port is .Some(port) { return port }
+    let given = std.sys.Env.var("PORT") ?? ""
+    if given.is_empty() { return DEFAULT_PORT }
+    let port: u64 = std.num.parse_u64(given) ?? 65_536
+    if port > 65_535 { fail Stop { message: "PORT is not a port number: $given" } }
+    port.to_u16()
+}
+
+priv fn bind(port: u16, any_port: bool) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { Stop } {
+    http.BoundServer.bind(server_config(port)) catch {
+        e => {
+            if !any_port || http.errno_of(e) != std.os.EADDRINUSE { fail Stop { message: "cannot listen on $HOST:$port: $e" } }
+            http.BoundServer.bind(server_config(0)) catch { e2 => fail Stop { message: "cannot listen on $HOST: $e2" } }
+        }
+    }
+}
+
+pub fn server_config(port: u16) -> http.ServerConfig {
+    // The regular tick lets the quiet streams send their heartbeat.
+    http.ServerConfig { addr: http.LOOPBACK, port, tick_ms: .Some(1000) }
+}
+
+/// Reads the live fleet once each second while it has clients.
+pub fn poll_live(feed: Feed, handle: http.ServerHandle, rex: fleet.Rex, move folders: fleet.Folders)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    let live = fleet.Fleet.new(move folders)
+    while feed.wait() {
+        if feed.put(live.read(rex)) { handle.wake() }
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+}
+
+/// Plays the demo fleet while it has clients.
+priv fn poll_demo(feed: Feed, handle: http.ServerHandle) needs { std.sys.Clock } {
+    if !feed.wait() { return }
+    let demo = fleet.Demo.new(std.time.wall_ns() / 1_000_000)
+    while feed.wait() {
+        if feed.put(demo.read(std.time.wall_ns() / 1_000_000)) { handle.wake() }
+        std.sys.Clock.sleep(std.time.millis(POLL_MS))
+    }
+}
+
+/// Ends the program when the process that started it is gone.
+priv fn watch_parent(pid: u32, handle: http.ServerHandle) needs { std.sys.Clock, std.sys.Process } {
+    while !handle.is_done() {
+        if !fleet.is_alive(pid.to_i64()) { std.sys.Process.exit(0) }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+}
+
+/// Serves `site` until `handle` stops it.
+pub fn serve(move server: http.BoundServer, handle: http.ServerHandle, site: Site, rex: fleet.Rex, folders: fleet.Folders) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
+{
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers: WORKERS }) catch {
+        http.WorkerLimitExceeded { .. } => {
+            server.close()
+            return "this Mac cannot start $WORKERS workers"
+        }
+    }
+    defer pool.release()
+    provide { http.SseHub.None, WorkerHandler.Village(site, rex) } {
+        scope {
+            let workers = fork { pool.run() }
+            let live = fork { poll_live(site.live, handle, rex, folders.clone()) }
+            let demo = fork { poll_demo(site.demo, handle) }
+            let fault: str = provide { http.WorkerLane.FromPool(pool), http.PipeLane.None, http.Ticker.None, Exchange.Village(site) } {
+                try { server.run()?; "" } catch {
+                    std.sys.IoError { kind, .. } => "$kind"
+                    http.RouteConflict.Duplicate { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. }
+                    | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. }
+                    | http.RouteConflict.BacktrackLimitExceeded { .. } => "the routes are not valid"
+                }
+            }
+            pool.close()
+            site.live.close()
+            site.demo.close()
+            workers.join_ok()
+            live.join_ok()
+            demo.join_ok()
+            fault
+        }
+    }
+}
+
+priv fn run(args: Args) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+    let (server, handle) = bind(port_of(args)?, args.any_port)?
+    defer handle.release()
+    let site = Site { public: find_public(args.public), port: server.port(), demo_only: args.demo, live: Feed.new(), demo: Feed.new() }
+    defer site.release()
+    let rex = fleet.Rex.find()
+    defer rex.close()
+    let note: str = if args.demo { " (demo fleet)" } else { "" }
+    std.sys.Stdio.write_out("Cratebury is open at http://$HOST:${site.port}$note\n") ?? ()
+    let fault = scope {
+        let watcher = fork { if args.parent is .Some(pid) { watch_parent(pid, handle) } }
+        let fault = serve(move server, handle, site, rex, fleet.Folders.find())
+        watcher.join_ok()
+        fault
+    }
+    if !fault.is_empty() { fail Stop { message: "the server stopped: $fault" } }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    provide { std.tasks.PoolTasks } {
+        let args: Args = try { cli.try_parse_env_as<Args>("village", "")? } catch { u => return cli.report(u) }
+        try { run(args)?; 0 } catch {
+            Stop { message } => {
+                std.sys.Stdio.eprintln("village: $message")
+                1
+            }
+        }
+    }
+}

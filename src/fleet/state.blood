@@ -1,0 +1,356 @@
+/// Puts the main sessions, their agents and their projects together in one `model.State`.
+namespace fleet
+
+/// How much of the last message of a main session the page gets.
+priv const MESSAGE_LIMIT: u64 = 3000
+
+/// Reads the live fleet. Keeps caches between reads.
+pub struct Fleet { scanner: Scanner, projects: Projects, links: OmpLinks }
+
+pub fn Fleet.new(move folders: Folders, lsof: str = "/usr/sbin/lsof") -> Fleet {
+    Fleet { projects: Projects.new(folders.home), scanner: Scanner.new(move folders), links: OmpLinks.new(lsof) }
+}
+
+/// A main session, as found in a pane, on disk, or both.
+priv struct Mayor {
+    harness: model.Harness,
+    pane: Option<Pane> = .None,
+    process: Option<Proc> = .None,
+    report: Option<Report> = .None,
+    session: Option<Session> = .None,
+}
+
+pub fn Fleet.read(mut f: Fleet, rex: Rex) -> model.State needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let snapshot = rex.panes()
+    let now = now_ms()
+    let mayors = f.mayors(snapshot.panes)
+    let agents = f.scanner.claude_agents(now)
+    agents.append_move(f.scanner.pi_agents(now))
+    let entries: Vec<Entry> = []
+    for mayor in mayors {
+        let info: Option<Info> = if mayor.session is .Some(session) { f.scanner.session_info(session) } else { .None }
+        let entry = mayor_entry(mayor, info)
+        if entry.member.status == model.Status.Asking && entry.member.ask.is_none() && mayor.harness == model.Harness.Claude && mayor.pane is .Some(pane) {
+            entry.member.ask = rex.screen_ask(pane.block_id)
+        }
+        entries.push(move entry)
+        if mayor.harness == model.Harness.Omp && mayor.session is .Some(session) { f.scanner.omp_agents(session, now, mut agents) }
+    }
+    agents.sort_by { a, b => (a.member.started_at ?? 0).cmp(b.member.started_at ?? 0) }
+    link_parents(mut agents, entries)
+    entries.append_move(move agents)
+    f.scanner.transcripts.sweep()
+    f.place(mut entries)
+    if snapshot.read { entries = only_in_rex(move entries) }
+    state_of(move entries)
+}
+
+// Main sessions
+
+priv fn Fleet.mayors(mut f: Fleet, panes: Vec<Pane>) -> Vec<Mayor> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sessions = claude_sessions(f.scanner.folders)
+    sessions.append_move(pi_sessions(f.scanner.folders))
+    let found: Vec<Mayor> = []
+    for pane in sorted_panes(panes) {
+        if mayor_in(pane, sessions) is .Some(mayor) && !has_mayor(found, mayor.harness, pid_of(mayor)) { found.push(move mayor) }
+    }
+    for session in sessions {
+        if !has_mayor(found, session.harness, session.pid) {
+            found.push(Mayor { harness: session.harness, session: .Some(session.clone()) })
+        }
+    }
+    let omp: Vec<i64> = []
+    for mayor in found {
+        if mayor.harness == model.Harness.Omp { omp.push(pid_of(mayor)) }
+    }
+    f.links.refresh(omp)
+    for i in 0..found.len() {
+        if found[i].harness == model.Harness.Omp { found[i].session = f.links.session(pid_of(found[i])) }
+    }
+    found
+}
+
+priv fn pid_of(mayor: Mayor) -> i64 {
+    if mayor.process is .Some(process) { return process.pid }
+    if mayor.session is .Some(session) { session.pid } else { 0 }
+}
+
+priv fn has_mayor(found: Vec<Mayor>, harness: model.Harness, pid: i64) -> bool {
+    for mayor in found {
+        if mayor.harness == harness && pid_of(mayor) == pid { return true }
+    }
+    false
+}
+
+/// The order of the IDs, so that the same pane wins when two show the same process.
+priv fn sorted_panes(panes: Vec<Pane>) -> Vec<Pane> {
+    let out = panes.clone()
+    out.sort_by { a, b =>
+        let order = std.text.cmp(a.session_id, b.session_id)
+        if order == Ordering.Equal { std.text.cmp(a.block_id, b.block_id) } else { order }
+    }
+    out
+}
+
+/// The outermost harness in a pane, because a harness can run another one as a tool.
+priv fn mayor_in(pane: Pane, sessions: Vec<Session>) -> Option<Mayor> {
+    let found: Option<Mayor> = .None
+    for process in pane.chain {
+        let reports: Vec<Report> = []
+        for report in pane.reports {
+            if report.pid == process.pid && report.owner == process.name { reports.push(report.clone()) }
+        }
+        // The newest report first. Reports without a time are last.
+        reports.sort_by { a, b => (b.updated_at ?? std.i64.MIN).cmp(a.updated_at ?? std.i64.MIN) }
+        let harness: model.Harness = if signature_of(process) is .Some(name) {
+            name
+        } else if reports.get_view(0) is .Some(report) {
+            report.harness
+        } else if only_session(sessions, process.pid) is .Some(name) {
+            name
+        } else {
+            continue
+        }
+        found = .Some(Mayor {
+            harness
+            pane: .Some(pane.clone())
+            process: .Some(process.clone())
+            report: first_report(reports, harness)
+            session: session_for(sessions, harness, process.pid)
+        })
+    }
+    found
+}
+
+priv fn signature_of(process: Proc) -> Option<model.Harness> {
+    let names = [std.text.ascii_lower_str(base_name(process.name)), std.text.ascii_lower_str(base_name(process.argv0))]
+    for harness in [model.Harness.Claude, model.Harness.Pi, model.Harness.Omp] {
+        let name = harness_program(harness)
+        if names[0] == name || names[1] == name { return .Some(harness) }
+    }
+    .None
+}
+
+priv fn harness_program(harness: model.Harness) -> str {
+    match harness {
+        .Claude => "claude"
+        .Pi => "pi"
+        .Omp => "omp"
+    }
+}
+
+/// The harness of the session record of a process, when only one harness has one.
+priv fn only_session(sessions: Vec<Session>, pid: i64) -> Option<model.Harness> {
+    let found: Option<model.Harness> = .None
+    for session in sessions {
+        if session.pid != pid { continue }
+        if found.is_some() { return .None }
+        found = .Some(session.harness)
+    }
+    found
+}
+
+priv fn first_report(reports: Vec<Report>, harness: model.Harness) -> Option<Report> {
+    for report in reports {
+        if report.harness == harness { return .Some(report.clone()) }
+    }
+    .None
+}
+
+priv fn session_for(sessions: Vec<Session>, harness: model.Harness, pid: i64) -> Option<Session> {
+    for session in sessions {
+        if session.harness == harness && session.pid == pid { return .Some(session.clone()) }
+    }
+    .None
+}
+
+priv fn mayor_entry(mayor: Mayor, info: Option<Info>) -> Entry {
+    let Mayor { harness, pane, process, report, session } = mayor.clone()
+    let own = session ?? Session {
+        harness, pid: 0, id: "", name: "", cwd: "", status: "", file: "", started_at: .None, updated_at: .None
+    }
+    let known = info ?? Info {}
+    let is_pi = harness == model.Harness.Pi
+    // Pi records only "busy" and "blocked". With a history, anything else means that it is done.
+    let recorded: str = if !is_pi || own.status is "busy" | "blocked" {
+        own.status.clone()
+    } else if known.recent.is_empty() {
+        ""
+    } else {
+        "done"
+    }
+    let reported = if report is .Some(r) { r.state.clone() } else { "" }
+    let status = mayor_status(if reported.is_empty() { recorded } else { reported })
+    let title: str = if pane is .Some(p) { pane_title(harness, p.title) } else { "" }
+    let task: str = if is_pi && report.is_none() {
+        if known.recent.get_view(0) is .Some(step) { step.detail.clone() } else { "" }
+    } else {
+        title.clone()
+    }
+    let label: str = if pane is .Some(p) { p.session_label.clone() ?? "" } else { "" }
+    keep_first(mut label, own.name.clone())
+    keep_first(mut label, match harness { .Claude => "Claude", .Pi => "Pi", .Omp => "omp" })
+    let description: str = if !is_pi {
+        title
+    } else if !own.name.is_empty() {
+        own.name.clone()
+    } else if word_at(std.text.ascii_lower_str(title), 0, ["pi"]) {
+        ""
+    } else {
+        title
+    }
+    // The transcript of omp can appear later, or change, while the pane stays the same.
+    let by_pane = harness == model.Harness.Omp
+    let key: str = if !own.id.is_empty() && !by_pane { own.id.clone() } else if pane is .Some(p) { p.block_id.clone() } else { "${own.pid}" }
+    let reported_at: Option<i64> = if report is .Some(r) { r.updated_at } else { .None }
+    let cwd: str = if process is .Some(p) { p.cwd.clone() } else { "" }
+    keep_first(mut cwd, own.cwd.clone())
+    let member = model.Member {
+        id: "mayor:$key"
+        agent_type: "mayor"
+        name: label
+        description
+        activity: mayor_activity(status, report, task)
+        ask: if status == model.Status.Asking { known.ask.clone() } else { .None }
+        handback: if status is .Running | .Asking { .None } else { some_text(cut(known.handback.trim(), MESSAGE_LIMIT).to_owned()) }
+        rex: if pane is .Some(p) {
+            .Some(model.RexLink { session_id: p.session_id.clone(), session_label: p.session_label.clone(), block_id: p.block_id.clone() })
+        } else {
+            .None
+        }
+        started_at: if by_pane { known.started_at } else { own.started_at }
+        updated_at: if reported_at.is_some() { reported_at } else { own.updated_at }
+        ..member_of(harness, .Mayor, status, known)
+    }
+    Entry { member, cwd, session: own.id }
+}
+
+priv fn mayor_status(state: str) -> model.Status {
+    match state {
+        "working" | "busy" => .Running
+        "blocked" => .Asking
+        "done" => .Succeeded
+        "error" => .Failed
+        _ => .Pending
+    }
+}
+
+priv fn mayor_activity(status: model.Status, report: Option<Report>, task: str) -> str {
+    let message: str = if report is .Some(r) { r.message.clone() } else { "" }
+    let reason: str = if report is .Some(r) { r.reason.clone() } else { "" }
+    match status {
+        .Running => if !message.is_empty() { message } else if !task.is_empty() { task.clone() } else { "Works" }
+        .Asking => match reason {
+            "permission" => "Waits for your permission"
+            "question" => "Has a question for you"
+            "auth" => "Needs a password or a sign-in"
+            _ => "Waits for you"
+        }
+        .Succeeded => "Done. Your turn"
+        .Failed => if message.is_empty() { "Stopped with an error" } else { message }
+        .Pending => "Idle. Waits for your next message"
+    }
+}
+
+/// omp titles its pane `π: <mode icon> <task>`, with an icon from the private use area.
+priv fn pane_title(harness: model.Harness, title: str) -> str {
+    if harness != model.Harness.Omp || !title.starts_with("π:") { return title.clone() }
+    let rest = title[3..].clone().trim()
+    if rest.is_empty() { return rest }
+    let first = std.text.decode_char(rest, 0)
+    let icon: u32 = first.c
+    let is_icon = (icon >= 0xe000 && icon <= 0xf8ff) || icon >= 0xf0000
+    if is_icon { std.text.trim(rest[first.len..].clone()) } else { rest }
+}
+
+// Links
+
+priv fn link_parents(mut agents: Vec<Entry>, mayors: Vec<Entry>) {
+    for i in 0..agents.len() {
+        if agents[i].session.is_empty() { continue }
+        for mayor in mayors {
+            if mayor.session == agents[i].session {
+                agents[i].member.parent_id = .Some(mayor.member.id.clone())
+                agents[i].member.parent_name = .Some(mayor.member.name.clone())
+            }
+        }
+    }
+}
+
+priv fn Fleet.place(mut f: Fleet, mut entries: Vec<Entry>) needs { std.sys.Process, std.sys.Clock } {
+    let folders: Vec<str> = []
+    for entry in entries {
+        if !entry.cwd.is_empty() { folders.push(entry.cwd.clone()) }
+    }
+    f.projects.load(folders)
+    // The repository of each project name, for folders that do not exist anymore.
+    let by_name: std.Map<str, str> = Map.new()
+    for i in 0..entries.len() {
+        if entries[i].cwd.is_empty() { continue }
+        let .Some(checkout) = f.projects.find(entries[i].cwd) else { continue }
+        let Checkout { project_id, project_name, worktree, branch, main, resolved } = move checkout
+        if resolved { by_name.insert(project_name.clone(), project_id.clone()) }
+        entries[i].resolved = resolved
+        entries[i].member.project_id = move project_id
+        entries[i].member.project_name = move project_name
+        entries[i].member.worktree = .Some(tilde(worktree, f.projects.home))
+        entries[i].member.is_main_worktree = main
+        if branch.is_some() && (entries[i].member.kind == model.Role.Mayor || entries[i].member.branch.is_none()) {
+            entries[i].member.branch = move branch
+        }
+    }
+    for i in 0..entries.len() {
+        if entries[i].resolved { continue }
+        if by_name.lookup(entries[i].member.project_name) is .Some(id) { entries[i].member.project_id = id }
+    }
+}
+
+/// Keeps the sessions with a pane and their agents. An agent in a project without a mayor moves to the
+/// project of its own mayor.
+priv fn only_in_rex(move entries: Vec<Entry>) -> Vec<Entry> {
+    let homes: std.Map<str, (str, str)> = Map.new()
+    let projects: std.Set<str> = Set.new()
+    for entry in entries {
+        if entry.member.rex.is_none() { continue }
+        homes.insert(entry.member.id.clone(), (entry.member.project_id.clone(), entry.member.project_name.clone()))
+        projects.insert(entry.member.project_id.clone())
+    }
+    let out: Vec<Entry> = []
+    for entry in move entries {
+        if entry.member.kind == model.Role.Mayor {
+            if entry.member.rex.is_some() { out.push(move entry) }
+            continue
+        }
+        let .Some(home) = homes.lookup(entry.member.parent_id.clone() ?? "") else { continue }
+        if !projects.contains(entry.member.project_id) {
+            entry.member.project_id = home.0.clone()
+            entry.member.project_name = home.1.clone()
+        }
+        out.push(move entry)
+    }
+    out
+}
+
+priv fn state_of(move entries: Vec<Entry>) -> model.State {
+    let projects: Vec<model.Project> = []
+    let agents: Vec<model.Member> = []
+    for entry in move entries {
+        let Entry { member, .. } = move entry
+        let at = projects.find_index { p => p.id == member.project_id } ?? projects.len()
+        if at == projects.len() {
+            projects.push(model.Project { id: member.project_id.clone(), name: member.project_name.clone(), worktrees: [] })
+        }
+        let path = member.worktree.clone() ?? member.project_id.clone()
+        let known = projects[at].worktrees.find_index { w => w.path == path }
+        if known.is_none() {
+            projects[at].worktrees.push(model.Worktree { path, branch: member.branch.clone(), main: member.is_main_worktree })
+        }
+        agents.push(move member)
+    }
+    for i in 0..projects.len() {
+        projects[i].worktrees.sort_by { a, b =>
+            if a.main == b.main { collate(a.path, b.path) } else if a.main { Ordering.Less } else { Ordering.Greater }
+        }
+    }
+    model.State { mode: .Live, projects, agents }
+}

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en" id="page">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Cratebury</title>
+    <link rel="icon" href="brand/crate.svg" />
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="village.js"></script>
+  </head>
+  <body>
+    <div id="scene"></div>
+    <div id="labels" class="label-layer"></div>
+
+    <header id="hud-top" class="hud hud-top">
+      <div id="brand" class="brand">
+        <img src="brand/crate.svg" alt="" width="48" height="45" />
+        <div>
+          <h1>Cratebury <span id="project-name" class="project-name" hidden></span></h1>
+          <p id="connection" class="connection" data-state="connecting">Connecting</p>
+        </div>
+      </div>
+      <nav id="others" class="others" aria-label="Other projects" hidden></nav>
+      <ul id="counts" class="counts"></ul>
+    </header>
+
+    <div id="left-stack" class="hud left-stack">
+      <button id="roster-toggle" class="roster-toggle" data-toggle aria-expanded="true" aria-controls="roster">Agents</button>
+      <aside id="roster" class="roster" aria-label="Agents"></aside>
+      <section id="worktrees" class="worktrees" aria-label="Worktrees" hidden></section>
+    </div>
+
+    <aside id="details" class="hud details" aria-label="Details" hidden>
+      <div id="details-head" aria-live="polite"></div>
+      <form id="answer" class="answer" aria-label="Answer" hidden></form>
+      <div id="details-body"></div>
+    </aside>
+
+    <div id="talk" class="hud talk" hidden aria-live="off"></div>
+
+    <div id="empty" class="hud empty" hidden>
+      <img src="brand/crate.svg" alt="" width="96" height="90" />
+      <h2>All is quiet</h2>
+      <p>No Claude Code, Pi or omp session runs in Rex now. Start one, and its crate walks into the village.</p>
+      <a class="button" href="?demo">Watch a demo</a>
+    </div>
+
+    <div id="toast" class="hud toast" role="status" hidden></div>
+  </body>
+</html>

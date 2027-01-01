@@ -1,0 +1,271 @@
+/// The small pixel pictures of the panels, drawn from grids of 9 by 9 characters.
+namespace scene
+
+pub enum Icon { Read, Edit, Test, Shell, Git, Web, Delegate, Think, Crown, Question, Alert, Asleep, Done, Stopped, Close, Claude, Pi }
+
+priv fn activity_icon(a: model.Activity) -> Icon {
+    match a {
+        .Read => .Read
+        .Edit => .Edit
+        .Test => .Test
+        .Shell => .Shell
+        .Git => .Git
+        .Web => .Web
+        .Delegate => .Delegate
+        .Think => .Think
+    }
+}
+
+/// What a crate does now. A main session wears its crown between two steps.
+priv fn now_icon(m: model.Member) -> Icon {
+    match m.status {
+        .Running => if m.current is .Some(step) { activity_icon(step.kind) } else if is_mayor(m) { .Crown } else { .Think }
+        .Asking => .Question
+        .Pending => .Asleep
+        .Succeeded => .Done
+        .Failed => .Stopped
+    }
+}
+
+priv fn grid(i: Icon) -> [str; 9] {
+    match i {
+        .Read => [
+            ".........",
+            "kkkk.kkkk",
+            "kiiikiiik",
+            "kgiikiigk",
+            "kiiikiiik",
+            "kggikiggk",
+            "kiiikiiik",
+            "kkkkkkkkk",
+            "....k....",
+        ]
+        .Edit => [
+            ".kkkkkk..",
+            ".kiiiigk.",
+            ".kggggggk",
+            ".kkkkkkk.",
+            "...kwk...",
+            "...kwk...",
+            "...kwk...",
+            "...kwk...",
+            "...kkk...",
+        ]
+        .Test => [
+            "..kkkkk..",
+            "...kik...",
+            "...kik...",
+            "...kik...",
+            "..kiiik..",
+            ".kiiiiik.",
+            ".kGGiGGk.",
+            "kGGGGGiGk",
+            "kkkkkkkkk",
+        ]
+        .Shell => [
+            ".kkkkkkk.",
+            "kkkkkkkkk",
+            "kkikkkkkk",
+            "kkkikkkkk",
+            "kkkkikkkk",
+            "kkkikkkkk",
+            "kkikkiikk",
+            "kkkkkkkkk",
+            ".kkkkkkk.",
+        ]
+        .Git => [
+            ".kkk.....",
+            ".kbk.....",
+            ".kkk.kkk.",
+            "..k..kbk.",
+            "..k..kkk.",
+            "..kkkkk..",
+            ".kkk.....",
+            ".kbk.....",
+            ".kkk.....",
+        ]
+        .Web => [
+            "..kkkkk..",
+            ".kbGGbbk.",
+            "kbGGGGbbk",
+            "kbGGGbbbk",
+            "kbbGbbGbk",
+            "kbbbbGGGk",
+            "kbbbbGGbk",
+            ".kbbbbbk.",
+            "..kkkkk..",
+        ]
+        .Delegate => [
+            "......kk.",
+            "....kkrk.",
+            "kkkkrrrk.",
+            "kiirrrrkk",
+            "kiirrrrkk",
+            "kkkkrrrk.",
+            ".kik.krk.",
+            ".kkk..kk.",
+            ".........",
+        ]
+        .Think => [
+            "..kkkkk..",
+            ".kiiiiik.",
+            "kiiiiiiik",
+            "kikikikik",
+            "kiiiiiiik",
+            ".kiiiiik.",
+            "..kkkkk..",
+            ".kk......",
+            "k........",
+        ]
+        .Crown => [
+            ".........",
+            "k...k...k",
+            "kk.kyk.kk",
+            "kykyyykyk",
+            "kyyyyyyyk",
+            "kyyyryyyk",
+            "kyyyyyyyk",
+            "kkkkkkkkk",
+            ".........",
+        ]
+        .Question => [
+            ".kkkkkkk.",
+            "ksskkkssk",
+            "kskkskksk",
+            "ksssskksk",
+            "kssskkssk",
+            "ksssssssk",
+            "kssskkssk",
+            ".kkkkkkk.",
+            "...kk....",
+        ]
+        .Alert => [
+            "...kkk...",
+            "...kkk...",
+            "...kkk...",
+            "...kkk...",
+            "...kkk...",
+            "....k....",
+            ".........",
+            "...kkk...",
+            "...kkk...",
+        ]
+        .Asleep => [
+            ".kkkkkkk.",
+            "kiiiiiiik",
+            "kikkkkkik",
+            "kiiiikiik",
+            "kiiikiiik",
+            "kiikiiiik",
+            "kikkkkkik",
+            ".kkkkkkk.",
+            "...kk....",
+        ]
+        .Done => [
+            ".kkkkkkk.",
+            "kGGGGGGGk",
+            "kGGGGGiGk",
+            "kGGGGiiGk",
+            "kGiGiiGGk",
+            "kGiiiGGGk",
+            "kGGiGGGGk",
+            "kGGGGGGGk",
+            ".kkkkkkk.",
+        ]
+        .Stopped => [
+            ".kkkkkkk.",
+            "krrrrrrrk",
+            "krirrrirk",
+            "krririrrk",
+            "krrrirrrk",
+            "krririrrk",
+            "krirrrirk",
+            "krrrrrrrk",
+            ".kkkkkkk.",
+        ]
+        .Close => [
+            ".........",
+            ".kk...kk.",
+            ".kkk.kkk.",
+            "..kkkkk..",
+            "...kkk...",
+            "..kkkkk..",
+            ".kkk.kkk.",
+            ".kk...kk.",
+            ".........",
+        ]
+        .Claude => [
+            "....o....",
+            ".o..o..o.",
+            "..o.o.o..",
+            "...ooo...",
+            "ooooooooo",
+            "...ooo...",
+            "..o.o.o..",
+            ".o..o..o.",
+            "....o....",
+        ]
+        .Pi => [
+            ".kkkkkkk.",
+            "kkkkkkkkk",
+            "kiiiiiiik",
+            "kkikkkikk",
+            "kkikkkikk",
+            "kkikkkikk",
+            "kkikkkiik",
+            "kkkkkkkkk",
+            ".kkkkkkk.",
+        ]
+    }
+}
+
+priv const FLAG: [str; 9] = [
+    "kkk......",
+    "kwkkkk...",
+    "kwcccckk.",
+    "kwcccccck",
+    "kwcccckk.",
+    "kwkkkk...",
+    "kwk......",
+    "kwk......",
+    "kkk......",
+]
+
+priv fn tone(c: u8) -> str {
+    match c {
+        'k' => hex(model.INK)
+        's' => hex(model.STRAW)
+        'i' => "#ffffff"
+        'g' => "#87959a"
+        'w' => "#b07a45"
+        'b' => "#3f7fd0"
+        'G' => "#2f9163"
+        'r' => "#c2483a"
+        'y' => "#f0b431"
+        _ => "#d97757"
+    }
+}
+
+/// Draws `rows`, where `c` has the color `own`, with one path for each run of a color.
+priv fn picture(class: str, rows: [str; 9], own: str) -> str {
+    let out = "<svg class=\"$class\" viewBox=\"0 0 9 9\" shape-rendering=\"crispEdges\" aria-hidden=\"true\">"
+    for y in 0..9u64 {
+        let row = rows[y]
+        let x: u64 = 0
+        while x < row.len() {
+            let from = x
+            let c = row.byte(from)
+            while x < row.len() && row.byte(x) == c { x += 1 }
+            if c == '.' { continue }
+            let fill = if c == 'c' { own.clone() } else { tone(c) }
+            out.push("<path fill=\"$fill\" d=\"M$from ${y}h${x - from}v1H${from}z\"/>")
+        }
+    }
+    out.push("</svg>")
+    out
+}
+
+pub fn icon(i: Icon) -> str { picture("icon", grid(i), "") }
+
+/// The flag of a worktree, or nothing when the project has only one.
+priv fn flag_svg(color: Option<u32>) -> str { if color is .Some(c) { picture("icon flag", FLAG, hex(c)) } else { "" } }

@@ -1,0 +1,33 @@
+/// The Lua program that `rex do` runs to read every pane in one call.
+namespace fleet
+
+priv const REX_SNAPSHOT: str = r#"local result = {}
+local sessions = rex.call("session.list").sessions or {}
+for _, session in ipairs(sessions) do
+  rex.call("session.attach", { session_id = session.session_id })
+  local listed = rex.call("session.list_blocks", { session_id = session.session_id }) or {}
+  for _, block in ipairs(listed.blocks or {}) do
+    if block.creator_name == "com.superlogical.terminal" then
+      local entry = {
+        session_id = session.session_id,
+        session_label = session.label,
+        block_id = block.block_id,
+        window_id = block.window_id,
+        placement = block.placement,
+      }
+      local ok, process = pcall(rex.call, "block.method", { session_id = session.session_id, block_id = block.block_id, method = "process" })
+      if ok then
+        entry.process = process.foreground
+        entry.ancestors = process.ancestors
+        entry.child = process.child
+      end
+      local okStatus, status = pcall(rex.call, "block.method", { session_id = session.session_id, block_id = block.block_id, method = "program_status" })
+      if okStatus then entry.status = status.records end
+      local okTitle, title = pcall(rex.call, "block.method", { session_id = session.session_id, block_id = block.block_id, method = "title" })
+      if okTitle then entry.title = title.title end
+      table.insert(result, entry)
+    end
+  end
+end
+return result
+"#

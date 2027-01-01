@@ -1,0 +1,68 @@
+/// Draws `build/icon.png` from the brand icon: `blood run desktop.make_icon.main`.
+namespace desktop.make_icon
+
+extern service Draw {
+    @objc("graphicsContextWithBitmapImageRep:") fn context(c: desktop.Obj, rep: desktop.Obj) -> desktop.Obj
+    @objc("setCurrentContext:") fn use_context(c: desktop.Obj, context: desktop.Obj)
+    @objc("initWithContentsOfFile:") fn init_file(image: desktop.Obj, path: desktop.Obj) -> Option<desktop.Obj>
+    @objc("drawInRect:") fn draw(image: desktop.Obj, move rect: objc.CgRect)
+    @objc("bezierPathWithRoundedRect:xRadius:yRadius:") fn rounded(c: desktop.Obj, move rect: objc.CgRect, rx: f64, ry: f64) -> desktop.Obj
+    @objc("fill") fn fill(path: desktop.Obj)
+    @objc("addClip") fn clip(path: desktop.Obj)
+    @objc("setShadowOffset:") fn set_offset(shadow: desktop.Obj, move size: objc.CgSize)
+    @objc("setShadowBlurRadius:") fn set_blur(shadow: desktop.Obj, radius: f64)
+    @objc("setShadowColor:") fn set_color(shadow: desktop.Obj, color: desktop.Obj)
+    @objc("set") fn apply(o: desktop.Obj)
+}
+
+priv const SIDE: u64 = 1024
+/// The free space around the icon, near Apple's template. It leaves 832 pixels: 32 for each of the 26 pixels
+/// of the drawing, so that they fall on whole pixels at 512, 256, 128, 64 and 32.
+priv const MARGIN: f64 = 96.0
+priv const RADIUS: f64 = 187.0
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { desktop.Ns, Draw, objc.Runtime, objc.DarwinAutoreleasePool } {
+        objc.with_autorelease_pool() { draw_icon() }
+    }
+}
+
+/// An `0xRRGGBB` color.
+priv fn paint(rgb: u32, alpha: f64) -> desktop.Obj needs { desktop.Ns } {
+    desktop.Ns.color(desktop.Ns.class_named(c"NSColor"), channel(rgb >> 16), channel(rgb >> 8), channel(rgb), alpha)
+}
+
+/// The lowest byte of `c`, from 0 to 1.
+priv fn channel(c: u32) -> f64 { (c & 255).to_f64() / 255.0 }
+
+priv fn draw_icon() -> u8 needs { desktop.Ns, Draw, std.sys.Stdio } {
+    // AppKit must run before it can draw text or images.
+    let _ = desktop.Ns.app(desktop.Ns.class_named(c"NSApplication"))
+    let .Some(icon) = Draw.init_file(desktop.Ns.alloc(desktop.Ns.class_named(c"NSImage")), desktop.text("public/brand/crate-icon.svg")) else {
+        desktop.say("Cannot read public/brand/crate-icon.svg. Run this in the root folder of the repository.")
+        return 1
+    }
+    let side = SIDE.to_f64()
+    let rep = desktop.bitmap(SIDE, side, [])
+    Draw.use_context(desktop.Ns.class_named(c"NSGraphicsContext"), Draw.context(desktop.Ns.class_named(c"NSGraphicsContext"), rep))
+    let area = objc.CgRect.new(MARGIN, MARGIN, side - 2.0 * MARGIN, side - 2.0 * MARGIN)
+    let shape = Draw.rounded(desktop.Ns.class_named(c"NSBezierPath"), area, RADIUS, RADIUS)
+    // The background of the icon, so that its edge has no dark line.
+    Draw.apply(paint(model.STRAW, 1.0))
+    for shadow in [(12.0f64, 28.0f64, 0.28f64), (2.0, 6.0, 0.18)] {
+        let s = desktop.Ns.new(desktop.Ns.class_named(c"NSShadow"))
+        Draw.set_offset(s, objc.CgSize.new(0.0, -shadow.0))
+        Draw.set_blur(s, shadow.1)
+        Draw.set_color(s, paint(model.INK, shadow.2))
+        Draw.apply(s)
+        Draw.fill(shape)
+    }
+    Draw.clip(shape)
+    Draw.draw(icon, area)
+    if !desktop.write_png(rep, "build/icon.png") {
+        desktop.say("Cannot write build/icon.png")
+        return 1
+    }
+    desktop.say("Wrote build/icon.png")
+    0
+}

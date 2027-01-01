@@ -1,0 +1,187 @@
+/// The land: grass, roads, the lake, the forest and the houses, painted once.
+namespace pixel
+
+pub const LAND_W: i32 = 1280
+pub const LAND_H: i32 = 800
+/// Where the point `0, 0` of the village is on the land.
+pub const LAND_X: i32 = 340
+pub const LAND_Y: i32 = 235
+
+/// The left top corner of each house.
+fn house_at(place: model.Place) -> (i32, i32) {
+    match place {
+        .Library => (136, 38)
+        .Workshop => (232, 35)
+        .Mill => (352, 184)
+        .Greenhouse => (313, 34)
+        .Post => (404, 90)
+        .Inn => (136, 184)
+        .Plaza | .Board => (232, 112)
+    }
+}
+
+/// The houses with two windows.
+fn lit_houses() -> [model.Place; 5] { [.Library, .Workshop, .Mill, .Post, .Inn] }
+
+priv const GRASS: u32 = 0xa5dc6e
+priv const BLADES: u32 = 0x7cc04e
+
+struct Flower { x: i32, y: i32, rgb: u32 }
+
+struct Land { picture: Picture, flowers: Vec<Flower>, ground: Ground }
+
+fn wet(x: i32, y: i32) -> bool {
+    let (dx, dy) = ((x - 462).to_f64() / 42.0, (y - 244).to_f64() / 36.0)
+    dx * dx + dy * dy < 1.0 + (hash(x / 4, y / 4, 0) - 0.5) * 0.1
+}
+
+/// Whether a point is on a road or on the square, or close to them.
+priv fn near_road(x: i32, y: i32) -> bool {
+    if x > 222 && x < 338 && y > 128 && y < 222 { return true }
+    for (a, b) in grass_roads() {
+        let (p, q) = (node(a), node(b))
+        let (fx, fy) = (x.to_f64(), y.to_f64())
+        if fx > std.f64.min(p.x, q.x) - 11.0 && fx < std.f64.max(p.x, q.x) + 11.0 && fy > std.f64.min(p.y, q.y) - 11.0 && fy < std.f64.max(p.y, q.y) + 11.0 { return true }
+    }
+    false
+}
+
+fn Land.new() -> Land {
+    let p = Picture { ox: LAND_X, oy: LAND_Y, ..Picture.new(LAND_W, LAND_H) }
+    p.rect(-LAND_X, -LAND_Y, LAND_W, LAND_H, GRASS)
+    for j in 0..LAND_H / 8 {
+        for i in 0..LAND_W / 8 {
+            if (i + j) % 2 == 0 || hash(i, j, 1) > 0.55 { continue }
+            let (x, y) = (i * 8 - LAND_X, j * 8 - LAND_Y)
+            p.rect(x + 2, y + 3, 1, 2, BLADES)
+            p.rect(x + 4, y + 3, 1, 2, BLADES)
+            p.dot(x + 3, y + 4, BLADES)
+        }
+    }
+    paint_roads(mut p)
+    paint_square(mut p)
+    for y in 200..290i32 {
+        for x in 412..512i32 {
+            if !wet(x, y) { continue }
+            let inner = wet(x - 2, y - 3) && wet(x + 2, y) && wet(x, y + 2)
+            p.dot(x, y, if inner { 0x58a4ec } else if !wet(x, y - 3) { 0x2f66b4 } else { 0xf0d494 })
+        }
+    }
+    let blocks = plant(mut p)
+    let flowers: Vec<Flower> = []
+    for n in 0..600i32 {
+        let (x, y) = ((hash(n, 1, 2) * 440.0).to_i32() + 100, (hash(n, 2, 2) * 300.0).to_i32())
+        if flowers.len() == 60 { break }
+        // They grow in patches.
+        if hash(x / 32, y / 32, 9) > 0.35 || !is_grass(p, x, y) { continue }
+        flowers.push(Flower { x, y, rgb: [0xff7a90u32, 0xffffff, model.STRAW][(n % 3).to_u64()] })
+    }
+    // The fountain and the legs of the notice board. The lamps are so thin that crates can pass.
+    blocks.push(Block { x0: 252, y0: 158, x1: 308, y1: 184 })
+    blocks.push(Block { x0: 226, y0: 126, x1: 266, y1: 136 })
+    Land { picture: move p, flowers: move flowers, ground: Ground.new(blocks) }
+}
+
+/// Whether there is only grass where a flower would grow.
+priv fn is_grass(p: Picture, x: i32, y: i32) -> bool {
+    for j in y - 1..y + 6 {
+        for i in x - 1..x + 6 {
+            let color = p.at(i, j)
+            if color != paint(GRASS) && color != paint(BLADES) { return false }
+        }
+    }
+    true
+}
+
+priv fn paint_roads(mut p: Picture) {
+    // The edges first, so that no edge crosses another road.
+    for (grow, rgb) in [(8i32, 0xc9964fu32), (7, 0xf0d494)] {
+        for (a, b) in grass_roads() {
+            let (q, r) = (node(a), node(b))
+            let (x, y) = (std.f64.min(q.x, r.x).to_i32(), std.f64.min(q.y, r.y).to_i32())
+            let (w, h) = (std.f64.abs(q.x - r.x).to_i32(), std.f64.abs(q.y - r.y).to_i32())
+            p.rect(x - grow, y - grow, w + grow * 2, h + grow * 2, rgb)
+        }
+    }
+    for y in 20..75i32 {
+        for x in 40..115i32 {
+            if p.at(x * 4, y * 4) == paint(0xf0d494) && hash(x, y, 3) < 0.1 { p.rect(x * 4, y * 4, 2, 1, 0xdcb570) }
+        }
+    }
+}
+
+priv fn paint_square(mut p: Picture) {
+    p.rect(224, 130, 112, 90, 0x8a8f96)
+    for y in 131..219i32 {
+        let (row, line) = ((y - 131) % 8, (y - 131) / 8)
+        for x in 225..335i32 {
+            let joint = row == 7 || (x - 225 + line % 2 * 8) % 16 == 0
+            p.dot(x, y, if y < 133 { 0xeef0ea } else if joint { 0xb4b9b6 } else { 0xd8dad4 })
+        }
+    }
+}
+
+priv fn near_house(x: i32, y: i32) -> bool {
+    for place in [model.Place.Library, .Workshop, .Mill, .Greenhouse, .Post, .Inn] {
+        let (hx, hy) = house_at(place)
+        if x > hx - 16 && x < hx + 90 && y > hy - 4 && y < hy + 84 { return true }
+    }
+    false
+}
+
+/// Whether a tree with its foot at this point leaves no room for a crate at its spot.
+priv fn covers_slot(x: i32, y: i32) -> bool {
+    for place in PLACES {
+        for s in slots(place) {
+            if std.f64.abs(s.x - x.to_f64()) < 44.0 && s.y > y.to_f64() - 60.0 && s.y < y.to_f64() + 26.0 { return true }
+        }
+    }
+    false
+}
+
+/// Whether a tree with its foot at this point covers a road, a house or water.
+priv fn is_taken(x: i32, y: i32) -> bool {
+    if covers_slot(x, y) || near_house(x, y) || wet(x, y) || wet(x + 14, y) || wet(x - 14, y) || wet(x, y - 30) { return true }
+    for dx in [-14i32, 0, 14] {
+        for dy in [0i32, 12, 24, 34] {
+            if near_road(x + dx, y - dy) { return true }
+        }
+    }
+    false
+}
+
+priv fn in_clearing(x: i32, y: i32) -> bool {
+    let (dx, dy) = ((x - 310).to_f64() / 218.0, (y - 152).to_f64() / 156.0)
+    let (ax, ay) = (dx * dx, dy * dy)
+    ax * ax + ay * ay < 1.0 + (hash(x / 24, y / 24, 4) - 0.5) * 0.3
+}
+
+/// Something that stands on the land, and the row of its foot.
+priv struct Stand { foot: i32, x: i32, y: i32, art: u64 }
+
+/// Paints the trees and the houses, and returns where they stand in the way.
+priv fn plant(mut p: Picture) -> Vec<Block> {
+    let art: Vec<Picture> = [tree(0, false), tree(1, false), tree(2, true), tree(3, true), library(), workshop(), mill(), greenhouse(), post_office(), inn()]
+    let stands: Vec<Stand> = []
+    let houses: [model.Place; 6] = [.Library, .Workshop, .Mill, .Greenhouse, .Post, .Inn]
+    for i in 0..6u64 {
+        let (x, y) = house_at(houses[i])
+        stands.push(Stand { foot: y + art[4 + i].h, x, y, art: 4 + i })
+    }
+    for j in 0..50i32 {
+        for i in 0..58i32 {
+            let (x, y) = (i * 23 + j % 2 * 11 - LAND_X, j * 17 - LAND_Y)
+            let lone = y > 84 && hash(x, y, 5) < 0.07
+            if (in_clearing(x, y) && !lone) || is_taken(x, y) { continue }
+            stands.push(Stand { foot: y, x: x - 15, y: y - 38, art: (hash(x, y, 7) * 4.0).to_u64() })
+        }
+    }
+    stands.sort_by_key { s => s.foot }
+    let blocks: Vec<Block> = []
+    for s in stands {
+        p.draw(art[s.art], s.x, s.y)
+        // A crate may pass behind the top of a roof or of a tree, but not hide it.
+        blocks.push(Block { x0: s.x - 7, y0: s.y + 2, x1: s.x + art[s.art].w + 7, y1: s.foot + 3 })
+    }
+    blocks
+}

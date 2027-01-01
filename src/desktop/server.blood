@@ -1,0 +1,140 @@
+/// The two background threads: one keeps the village server running, one reads its events.
+namespace desktop
+
+pub shareable extern service MainQueue {
+    @c_symbol("_dispatch_main_q") fn main_queue() -> std.ffi.Ptr<u8>
+    @c_symbol("cratebury_on_main") fn on_main() -> std.ffi.CFn<fn(u64) -> ()>
+    fn send(queue: std.ffi.Ptr<u8>, context: u64, work: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_async_f"
+}
+
+/// What a background thread tells the main thread.
+pub enum News {
+    /// The server listens on `port` as process `pid`.
+    Serving { port: u16, pid: u32 },
+    Stopped,
+    Fleet { state: model.State },
+}
+
+pub struct Letter { pub app: u64, pub news: News }
+
+/// Hands `news` to `cratebury_on_main` on the main thread.
+pub fn tell_main(app: u64, move news: News) needs { MainQueue } {
+    let letter = std.hot.box_new_shared<Letter>(Letter { app, news })
+    MainQueue.send(MainQueue.main_queue(), letter, MainQueue.on_main())
+}
+
+pub fn say(line: str) needs { std.sys.Stdio } {
+    // Without a terminal or a log there is nobody to tell.
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// How to start the server.
+pub struct Job {
+    pub app: u64,
+    pub program: str,
+    pub args: Vec<str>,
+    pub env: Vec<(str, str)>,
+    pub home: str,
+}
+
+/// The job, and where to send the port of each new server.
+pub struct Keeper { pub job: Job, pub ports: std.sync.Sink<u16> }
+
+/// An app that starts from the Dock has a short PATH, so ask the login shell for the real one.
+priv fn child_env(env: Vec<(str, str)>, home: str) -> Vec<str> needs { std.sys.Process, std.sys.Stdio } {
+    let shell: str = "/bin/zsh"
+    let inherited: str = ""
+    let out: Vec<str> = []
+    for pair in env {
+        if pair.0 == "SHELL" && !pair.1.is_empty() { shell = pair.1.clone() }
+        if pair.0 == "PATH" { inherited = pair.1.clone() } else { out.push("${pair.0}=${pair.1}") }
+    }
+    let ask = std.sys.command(shell)
+    ask.args = ["-ilc", "printf \"__PATH__%s__PATH__\" \"$$PATH\""]
+    ask.stderr = .Null
+    std.sys.timeout(mut ask, 4_000_000_000)
+    let login = try { marked_path(std.sys.Process.run(ask)?.stdout) } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => {
+            say("Cannot read the PATH of the login shell.")
+            ""
+        }
+    }
+    out.push("PATH=${join_path(login, inherited, home)}")
+    out
+}
+
+/// Runs the server one time, until it ends.
+priv fn serve(job: Job, env: Vec<str>, ports: std.sync.Sink<u16>) needs { std.sys.Process, std.sys.Stdio, MainQueue } fails { std.sys.IoError } {
+    let cmd = std.sys.command(job.program)
+    cmd.args = job.args.clone()
+    cmd.env = .Some(env.clone())
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    let pid = child.pid()
+    defer { let _ = std.sys.IoChild.wait(move child) catch { std.sys.IoError { .. } => std.sys.Exit.Unknown } }
+    let text = std.bytes.Bytes.new()
+    while child.read_stdout_some(mut text)? > 0 {
+        while std.bytes.find_byte_opt(text.view_of(), '\n') is .Some(end) {
+            let line = std.text.from_utf8_lossy(text.view_range(0, end))
+            text.consume(end + 1)
+            say(line)
+            if ready_port(line) is .Some(port) {
+                tell_main(job.app, .Serving { port, pid })
+                let _ = ports.send(port)
+            }
+        }
+    }
+}
+
+/// Keeps the server running. A server that ends at once gets a longer pause each time.
+pub fn supervise(move keeper: Keeper) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, MainQueue } {
+    let Keeper { job, ports } = keeper
+    defer std.sync.Sink.release(move ports)
+    let env = child_env(job.env, job.home)
+    let pause: i64 = 1
+    while true {
+        let start = std.sys.Clock.now()
+        serve(job, env, ports) catch { std.sys.IoError { path, kind } => say("Cannot run the village server: $path: ${kind.message()}") }
+        tell_main(job.app, .Stopped)
+        let lived = (std.sys.Clock.now() - start) / 1_000_000_000
+        pause = if lived > 10 { 1 } else { std.num.min<i64>(pause * 2, 10) }
+        say("The village server ended. It starts again in $pause s.")
+        std.sys.Clock.sleep(std.time.seconds(pause))
+    }
+}
+
+/// Reads the events until the server closes the connection.
+priv fn read_events(app: u64, port: u16) needs { std.sys.Net, MainQueue } fails { std.sys.IoError, BadStream } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port)
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    // HTTP/1.0, so the answer has no chunks.
+    std.sys.Net.send(fd, std.bytes.of_str("GET /events HTTP/1.0\r\nHost: 127.0.0.1:$port\r\nAccept: text/event-stream\r\n\r\n"))?
+    let reader = EventReader {}
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Net.recv(fd, mut bytes)? > 0 {
+        for data in reader.push(bytes.view_of())? {
+            let state = std.json.decode<model.State>(data) catch { std.json.Bad { .. } => fail BadStream { reason: "The fleet data is not valid" } }
+            tell_main(app, .Fleet { state })
+        }
+        bytes.clear()
+    }
+}
+
+pub struct Listener { pub app: u64, pub ports: std.sync.Channel<u16> }
+
+pub fn listen(move job: Listener) needs { std.sys.Net, std.sys.Stdio, MainQueue } {
+    let Listener { app, ports } = job
+    defer std.sync.Channel.release(move ports)
+    let port = ports.recv() catch { std.sync.ChannelClosed { .. } => return }
+    while true {
+        read_events(app, port) catch {
+            BadStream { reason } => say("Cannot read the fleet: $reason")
+            std.sys.IoError { kind, .. } => say("Lost the village server: ${kind.message()}")
+        }
+        match ports.recv_timeout(1_000_000_000) {
+            .Ok(next) => { port = next }
+            .Err(.Timeout) => {}
+            .Err(.Closed) => return
+        }
+    }
+}

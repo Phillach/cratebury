@@ -1,0 +1,104 @@
+/// The text that the village server sends: its first line, and the event stream.
+namespace desktop
+
+priv const READY: str = "Cratebury is open at "
+/// More than any real snapshot, so a broken peer cannot fill the memory.
+priv const LINE_MAX: u64 = 67108864
+
+/// The port in the line that the server prints when it listens.
+pub fn ready_port(line: str) -> Option<u16> {
+    let start: str = "${READY}http://127.0.0.1:"
+    if !line.starts_with(start) { return .None }
+    let end = start.len()
+    while end < line.len() && line.byte(end) >= '0' && line.byte(end) <= '9' { end += 1 }
+    let port = std.num.parse_u64(line[start.len()..end]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if port == 0 || port > 65535 { .None } else { .Some(port.to_u16()) }
+}
+
+@derive(Show, Eq)
+pub struct BadStream { pub reason: str }
+
+/// Reads an HTTP response with server-sent events, in pieces of any size.
+pub struct EventReader {
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// How much of `pending` has no line end.
+    priv scanned: u64 = 0,
+    priv part: Part = .Status,
+    priv fleet: bool = false,
+    priv data: str = "",
+}
+
+@derive(Copy, Eq)
+priv enum Part { Status, Headers, Events }
+
+/// The data of each `fleet` event that `bytes` completes.
+pub fn EventReader.push(mut r: EventReader, bytes: [u8]) -> Vec<str> fails { BadStream } {
+    let out: Vec<str> = []
+    r.pending.push_bytes(bytes)
+    let start: u64 = 0
+    let at = r.scanned
+    while at < r.pending.len() {
+        if r.pending.byte(at) != '\n' {
+            at += 1
+            continue
+        }
+        let end = if at > start && r.pending.byte(at - 1) == '\r' { at - 1 } else { at }
+        let line = r.pending.to_str_range(start, end) catch { std.Malformed { .. } => fail BadStream { reason: "The text is not UTF-8" } }
+        take_line(mut r, line, mut out)?
+        at += 1
+        start = at
+    }
+    r.pending.consume(start)
+    r.scanned = r.pending.len()
+    if r.scanned > LINE_MAX { fail BadStream { reason: "A line is too long" } }
+    out
+}
+
+priv fn take_line(mut r: EventReader, line: str, mut out: Vec<str>) fails { BadStream } {
+    match r.part {
+        .Status => {
+            if !line.starts_with("HTTP/1.") || !line.contains(" 200") { fail BadStream { reason: line.clone() } }
+            r.part = .Headers
+        }
+        .Headers => if line.is_empty() { r.part = .Events }
+        .Events => {
+            if line.is_empty() {
+                let data = std.mem.take(mut r.data)
+                if r.fleet && !data.is_empty() { out.push(data) }
+                r.fleet = false
+            } else if line.starts_with("event:") {
+                r.fleet = line[6..].trim() == "fleet"
+            } else if line.starts_with("data:") {
+                r.data.push(line[5..].trim())
+            }
+        }
+    }
+}
+
+/// The folders of `login`, `inherited` and the usual ones, each one time.
+pub fn join_path(login: str, inherited: str, home: str) -> str {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let usual: str = "/opt/homebrew/bin:/usr/local/bin:$home/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    for list in [login.clone(), inherited.clone(), usual] {
+        for dir in list.split(":") {
+            if !dir.is_empty() && seen.insert(dir.clone()) { out.push(dir.clone()) }
+        }
+    }
+    std.text.join(out, ":")
+}
+
+priv const PATH_MARK: str = "__PATH__"
+
+/// The PATH between the marks: a login shell can print other text around it.
+pub fn marked_path(output: str) -> str {
+    let start = output.find(PATH_MARK) catch { NotFound { .. } => return "" }
+    let from = start + PATH_MARK.len()
+    let end = output.find_from(PATH_MARK, from) catch { NotFound { .. } => return "" }
+    output[from..end].clone()
+}
+
+/// A script that opens `id` in the page, also when the village is not ready yet.
+pub fn focus_script(action: str, id: str) -> str {
+    "(function go(n) { if (window.village?.$action) window.village.$action(${std.json.encode(id)}); else if (n) setTimeout(go, 200, n - 1); })(100)"
+}

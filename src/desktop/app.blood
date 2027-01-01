@@ -1,0 +1,261 @@
+/// The window, the menu bar crate and the notifications. Runs on the main thread.
+namespace desktop
+
+/// The objects that live as long as the app.
+@derive(Copy)
+pub struct Parts { pub me: Obj, pub window: Obj, pub web: Obj, pub tray: Obj, pub lid_open: Obj, pub lid_closed: Obj }
+
+/// The state of the app, in a `std.hot` box whose handle is the `_app` variable of the controller.
+/// AppKit calls back while it handles a call, so never hold the box over a call to AppKit.
+pub struct App {
+    pub parts: Parts,
+    pub watch: Watch = Watch {},
+    pub menu: Vec<Item> = [],
+    /// The address of the village, without a slash at the end. Empty until the server listens.
+    pub address: str = "",
+    /// Whether the page is there.
+    pub loaded: bool = false,
+    /// Whether to show the window when the page is there.
+    pub reveal: bool = true,
+    /// Whether the first show leaves the user in the app where they are, such as after an update.
+    pub quiet: bool = false,
+    /// The process of the server, to end it with the app.
+    pub server: Option<u32> = .None,
+    pub bounds_file: str,
+    pub capture: Option<str>,
+    /// Notifications need an app bundle.
+    pub bundled: bool,
+}
+
+pub fn parts(app: u64) -> Parts { std.hot.with_box<App, Parts>(app) { a => a.parts } }
+
+priv fn screen_height() -> f64 needs { Ns } {
+    let screens = Ns.screens(Ns.class_named(c"NSScreen"))
+    if Ns.count(screens) == 0 { 0.0 } else { Ns.frame(Ns.at(screens, 0)).size.height }
+}
+
+pub fn saved_frame(path: str) -> Option<objc.CgRect> needs { Ns, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let height = screen_height()
+    let screens = Ns.screens(Ns.class_named(c"NSScreen"))
+    let areas: Vec<Bounds> = []
+    for i in 0..Ns.count(screens) { areas.push(Bounds.from_appkit(Ns.work_area(Ns.at(screens, i)), height)) }
+    let .Some(found) = saved_bounds(text, areas) else { return .None }
+    .Some(found.to_appkit(height))
+}
+
+pub fn save_frame(app: u64) needs { Ns, std.sys.Fs, std.sys.Stdio } {
+    let bounds = Bounds.from_appkit(Ns.frame(parts(app).window), screen_height())
+    let path = std.hot.with_box<App, str>(app) { a => a.bounds_file.clone() }
+    std.sys.write_text(path, std.json.encode(bounds)) catch { std.sys.IoError { kind, .. } => say("Cannot save the window position: ${kind.message()}") }
+}
+
+pub fn show_window(window: Obj) needs { Ns } {
+    if Ns.is_miniaturized(window) { Ns.deminiaturize(window, .None) }
+    Ns.show(window, .None)
+    Ns.activate(Ns.app(Ns.class_named(c"NSApplication")), true)
+}
+
+/// Shows the window behind the others, and does not take the keyboard.
+pub fn show_behind(window: Obj) needs { Ns } { Ns.show_back(window, .None) }
+
+pub fn toggle_window(window: Obj) needs { Ns } {
+    if Ns.is_visible(window) && Ns.is_key(window) { Ns.hide(window, .None) } else { show_window(window) }
+}
+
+priv const FULL_SCREEN: u64 = 16384
+priv const BUTTON_MARGIN: f64 = 16.0
+
+/// Puts the window buttons 16 points from the corner. AppKit moves them back after a resize.
+pub fn place_buttons(window: Obj) needs { Ns } {
+    if Ns.style(window) & FULL_SCREEN != 0 { return }
+    let .Some(close) = Ns.window_button(window, 0) else { return }
+    let .Some(small) = Ns.window_button(window, 1) else { return }
+    let .Some(large) = Ns.window_button(window, 2) else { return }
+    let .Some(bar) = Ns.superview(close) else { return }
+    let .Some(holder) = Ns.superview(bar) else { return }
+    let first = Ns.frame(close)
+    let step = Ns.frame(small).origin.x - first.origin.x
+    let height = first.size.height + 2.0 * BUTTON_MARGIN
+    let area = Ns.frame(holder)
+    Ns.set_frame(holder, objc.CgRect.new(area.origin.x, Ns.frame(window).size.height - height, area.size.width, height))
+    Ns.set_origin(close, objc.CgPoint.new(BUTTON_MARGIN, BUTTON_MARGIN))
+    Ns.set_origin(small, objc.CgPoint.new(BUTTON_MARGIN + step, BUTTON_MARGIN))
+    Ns.set_origin(large, objc.CgPoint.new(BUTTON_MARGIN + 2.0 * step, BUTTON_MARGIN))
+}
+
+pub fn load_page(app: u64) needs { Ns } {
+    let address = std.hot.with_box_mut<App, str>(app) { mut a =>
+        a.loaded = false
+        a.address.clone()
+    }
+    if address.is_empty() { return }
+    if Ns.url(Ns.class_named(c"NSURL"), text("$address/")) is .Some(link) {
+        let _ = Ns.load(parts(app).web, Ns.request(Ns.class_named(c"NSURLRequest"), link))
+    }
+}
+
+pub fn run_in_page(app: u64, action: str, id: str) needs { Ns } {
+    let p = parts(app)
+    show_window(p.window)
+    Ns.run_script(p.web, text(focus_script(action, id)), .None)
+}
+
+/// The key of the agent ID in a notification.
+pub const AGENT_KEY: str = "agent"
+
+/// Opens the village on an agent, in its project, where the user can answer it.
+pub fn open_agent(app: u64, id: str) needs { Ns } { run_in_page(app, "focusAgent", id) }
+
+pub fn notify(notice: Notice) needs { Ns, std.sys.Stdio, objc.BlockRuntime } {
+    let content = Ns.autorelease(Ns.new(Ns.class_named(c"UNMutableNotificationContent")))
+    Ns.set_title(content, text(notice.title))
+    Ns.set_subtitle(content, text(notice.subtitle))
+    Ns.set_text(content, text(notice.body))
+    Ns.set_sound(content, Ns.sound(Ns.class_named(c"UNNotificationSound"), text("woah.aiff")))
+    let info = new_map()
+    Ns.put(info, text(notice.agent), text(AGENT_KEY))
+    Ns.set_info(content, info)
+    let id = Ns.uuid_string(Ns.autorelease(Ns.new(Ns.class_named(c"NSUUID"))))
+    let request = Ns.retain(Ns.notification_request(Ns.class_named(c"UNNotificationRequest"), id, content, .None))
+    let center = Ns.notification_center(Ns.class_named(c"UNUserNotificationCenter"))
+    let title = Ns.retain(text(notice.title))
+    // macOS asks the user the first time, and answers at once after that.
+    let allowed = Ns.on_answer() { yes, error =>
+        if yes {
+            let shown = Ns.on_done() { problem =>
+                if problem is .Some { say("Notification failed: ${describe(problem)}") } else { say("Notification shown: ${text_of(.Some(title))}") }
+                Ns.release(title)
+            }
+            Ns.notify(center, request, shown)
+            objc.once_block_release(move shown)
+        } else {
+            say("Notification failed: ${if error is .Some { describe(error) } else { "not allowed in the System Settings" }}")
+            Ns.release(title)
+        }
+        Ns.release(request)
+    }
+    Ns.authorize(center, 6, allowed)
+    objc.once_block_release(move allowed)
+}
+
+priv fn starts_at_login() -> bool needs { Ns } {
+    Ns.login_status(Ns.login_service(Ns.class_named(c"SMAppService"))) == 1
+}
+
+pub fn toggle_login(app: u64) needs { Ns, objc.Runtime, std.sys.Stdio } {
+    let service = Ns.login_service(Ns.class_named(c"SMAppService"))
+    let ok = if starts_at_login() { Ns.login_unregister(service, .None) } else { Ns.login_register(service, .None) }
+    if !ok { say("Cannot change the login item.") }
+    refresh_tray(app)
+}
+
+pub fn menu_item(menu: Obj, title: str, action: Option<objc.ObjcSel>, key: str) -> Obj needs { Ns } {
+    let item = Ns.autorelease(Ns.init_item(Ns.alloc(Ns.class_named(c"NSMenuItem")), text(title), action, text(key)))
+    Ns.add_item(menu, item)
+    item
+}
+
+pub fn new_menu(title: str) -> Obj needs { Ns } {
+    Ns.autorelease(Ns.init_menu(Ns.alloc(Ns.class_named(c"NSMenu")), text(title)))
+}
+
+pub const CONTROL: u64 = 262144
+pub const OPTION: u64 = 524288
+pub const COMMAND: u64 = 1048576
+
+priv fn build_menu(me: Obj, items: Vec<Item>) -> Obj needs { Ns, objc.Runtime } {
+    let menu = new_menu("")
+    Ns.set_autoenable(menu, false)
+    for item in items {
+        match item {
+            .Separator => Ns.add_item(menu, Ns.separator(Ns.class_named(c"NSMenuItem")))
+            .Header { text: title } => Ns.set_enabled(menu_item(menu, title, .None, ""), false)
+            .Open => {
+                let row = menu_item(menu, "Open Cratebury", .Some(objc.Runtime.sel_register(c"openVillage:")), "v")
+                Ns.set_modifiers(row, CONTROL | OPTION)
+                Ns.set_target(row, me)
+            }
+            .Answer { text: title, id } => {
+                let row = menu_item(menu, title, .Some(objc.Runtime.sel_register(c"answerAgent:")), "")
+                Ns.set_represented(row, text(id))
+                Ns.set_target(row, me)
+            }
+            .Project { text: title, id } => {
+                let row = menu_item(menu, title, .Some(objc.Runtime.sel_register(c"openProject:")), "")
+                Ns.set_represented(row, text(id))
+                Ns.set_target(row, me)
+            }
+            .Login { on } => {
+                let row = menu_item(menu, "Start at login", .Some(objc.Runtime.sel_register(c"toggleLogin:")), "")
+                Ns.set_state(row, if on { 1 } else { 0 })
+                Ns.set_target(row, me)
+            }
+            .Quit => Ns.set_target(menu_item(menu, "Quit Cratebury", .Some(objc.Runtime.sel_register(c"terminate:")), "q"), Ns.app(Ns.class_named(c"NSApplication")))
+        }
+    }
+    menu
+}
+
+pub fn refresh_tray(app: u64) needs { Ns, objc.Runtime } {
+    let at_login = starts_at_login()
+    let p = parts(app)
+    let (title, open, menu) = std.hot.with_box_mut<App, (str, bool, Option<Vec<Item>>)>(app) { mut a =>
+        let items = a.watch.menu(at_login)
+        let changed = items != a.menu
+        if changed { a.menu = items.clone() }
+        let out: Option<Vec<Item>> = if changed { .Some(items) } else { .None }
+        (a.watch.title(), a.watch.lid_open(), out)
+    }
+    let button = Ns.button(p.tray)
+    Ns.set_image(button, if open { p.lid_open } else { p.lid_closed })
+    Ns.set_title(button, text(title))
+    if menu is .Some(items) { Ns.set_menu(p.tray, build_menu(p.me, items)) }
+}
+
+pub fn receive(app: u64, move news: News) needs { Ns, objc.Runtime, objc.BlockRuntime, std.sys.Stdio } {
+    match move news {
+        .Serving { port, pid } => {
+            let address: str = "http://127.0.0.1:$port"
+            let same = std.hot.with_box_mut<App, bool>(app) { mut a =>
+                let same = a.loaded && a.address == address
+                a.server = .Some(pid)
+                a.address = address.clone()
+                same
+            }
+            // The page finds a server that comes back on the same port by itself.
+            if !same { load_page(app) }
+        }
+        .Stopped => std.hot.with_box_mut<App, ()>(app) { mut a => a.server = .None }
+        .Fleet { state } => {
+            let (notices, bundled) = std.hot.with_box_mut<App, (Vec<Notice>, bool)>(app) { mut a => (a.watch.update(move state), a.bundled) }
+            if bundled { for notice in notices { notify(notice) } }
+            refresh_tray(app)
+        }
+    }
+}
+
+/// Saves a picture of the page, for tests, and prints where the window and the crate are.
+pub fn capture(app: u64, path: str) needs { Ns, std.sys.Stdio, objc.BlockRuntime } {
+    let p = parts(app)
+    let height = screen_height()
+    let bounds = Bounds.from_appkit(Ns.frame(p.window), height)
+    let button = Ns.button(p.tray)
+    let title = text_of(.Some(Ns.title(button)))
+    let crate = if Ns.window_of(button) is .Some(w) { Bounds.from_appkit(Ns.frame(w), height) } else { Bounds { x: 0.0, y: 0.0, width: 0.0, height: 0.0 } }
+    let facts = Ns.retain(text("{\"bounds\":${std.json.encode(bounds)},\"trayTitle\":${std.json.encode(title)},\"trayBounds\":${std.json.encode(crate)}}"))
+    let file = Ns.retain(text(path))
+    let done = Ns.on_snapshot() { image, error =>
+        let .Some(picture) = image else {
+            say("Cannot capture the window: ${describe(error)}")
+            return
+        }
+        let .Some(tiff) = Ns.tiff(picture) else { return }
+        let .Some(rep) = Ns.rep_from_data(Ns.class_named(c"NSBitmapImageRep"), tiff) else { return }
+        let name = text_of(.Some(file))
+        say(if write_png(rep, name) { "Captured the window to $name" } else { "Cannot write $name" })
+        say(text_of(.Some(facts)))
+    }
+    Ns.snapshot(p.web, .None, done)
+    objc.once_block_release(move done)
+}
