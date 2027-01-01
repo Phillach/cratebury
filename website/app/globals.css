@@ -550,6 +550,22 @@ fieldset:disabled .choice {
   margin: 12px 0;
 }
 
+/* Page not found */
+
+.lost {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  padding: 24px;
+}
+.lost .box {
+  display: grid;
+  justify-items: start;
+  gap: 18px;
+  max-width: 540px;
+  padding: 27px;
+}
+
 /* Footer */
 
 footer {

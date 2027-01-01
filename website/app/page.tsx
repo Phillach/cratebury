@@ -1,3 +1,4 @@
+import type { Metadata } from 'next';
 import { Command } from '@/components/Command';
 import { Question } from '@/components/Question';
 import { type Art, Sprite } from '@/components/Sprite';
@@ -13,6 +14,8 @@ const HOUSES: { sign: string; art: Art; text: string }[] = [
   { sign: 'Deliver', art: 'post', text: 'The post office. Commits, pushes and pull requests leave from here.' },
   { sign: 'Rest', art: 'inn', text: 'The inn. An agent with nothing to do goes to sleep.' },
 ];
+
+export const metadata: Metadata = { alternates: { canonical: '/' } };
 
 const INSTALL = `curl -fsSL https://blood-lang.org/install.sh |
   BLOOD_VERSION=0.0.30 sh
